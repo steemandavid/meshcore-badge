@@ -13,10 +13,13 @@ then does nothing" class of bug without needing a badge:
   * every activity/service entrypoint exists and really defines the class the manifest names,
     so the launcher and the boot service have something to construct
   * the icon exists and is genuinely a 64x64 PNG
+  * nothing uses string methods that MicroPython lacks (str.isalnum and friends): the unit
+    tests run on desktop CPython, where they work, so without this they ship
 
 Usage: check_app.py <app-dir> [--slug SLUG]
 """
 import ast
+import builtins
 import json
 import os
 import struct
@@ -46,6 +49,168 @@ def defines_class(path, classname):
     with open(path) as fh:
         tree = ast.parse(fh.read(), path)
     return any(isinstance(n, ast.ClassDef) and n.name == classname for n in ast.walk(tree))
+
+
+# CPython has these, the badge's MicroPython (MicroPythonOS 0.23.1) has not, measured on the
+# badge. A call fails there only, at runtime. (isalpha, isdigit, isspace, isupper, islower,
+# center, partition and rfind DO exist there, so they are not listed.)
+MICROPYTHON_LACKS = (
+    ".isalnum(", ".isnumeric(", ".title(", ".casefold(", ".swapcase(", ".zfill(",
+    ".removeprefix(", ".removesuffix(", ".expandtabs(", ".format_map(", "unicodedata",
+    "functools.", "itertools.", "collections.", "datetime.",
+)
+
+
+def check_micropython(appdir):
+    """Every .py is scanned for what desktop Python has and MicroPython lacks."""
+    errors = 0
+    for name in sorted(os.listdir(appdir)):
+        if not name.endswith(".py"):
+            continue
+        path = os.path.join(appdir, name)
+        with open(path, encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, 1):
+                code = line.split("#", 1)[0]
+                for needle in MICROPYTHON_LACKS:
+                    if needle in code:
+                        errors += fail("%s:%d uses %s, which MicroPython does not have"
+                                       % (name, lineno, needle.strip(".(")))
+                stripped = code.strip()
+                if stripped.startswith("async ") or stripped.startswith("await "):
+                    errors += fail("%s:%d uses async/await, which this app does not use on the "
+                                   "badge (MicroPythonOS threads instead)" % (name, lineno))
+    print("checked %d modules for MicroPython gaps" % len([n for n in os.listdir(appdir)
+                                                           if n.endswith(".py")]))
+    return errors
+
+
+# --- undefined names -------------------------------------------------------- #
+# A name that is used but never defined is the failure the compiler cannot see and the
+# desktop tests do not reach: "lv" where the module only ever imported "lvgl", a constant
+# added in one place and used in another. This is a scope-aware check (locals, enclosing
+# functions, module, builtins), so it does not fire on ordinary code.
+_BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__path__"}
+
+
+def _add_target(node, out):
+    if isinstance(node, ast.Name):
+        out.add(node.id)
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for e in node.elts:
+            _add_target(e, out)
+    elif isinstance(node, ast.Starred):
+        _add_target(node.value, out)
+
+
+def _bound_names(stmts):
+    """Names bound anywhere in this scope, not counting nested function/class scopes."""
+    out = set()
+    stack = list(stmts)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.add(n.name)
+            continue                                   # a nested scope of its own
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                out.add(a.asname or a.name.split(".")[0])
+        elif isinstance(n, ast.Assign):
+            for t in n.targets:
+                _add_target(t, out)
+        elif isinstance(n, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
+            _add_target(n.target, out)
+        elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+            _add_target(n.target, out)
+            stack.extend(getattr(n, "body", []))
+            if isinstance(n, ast.comprehension):
+                stack.extend(n.iter.elts if isinstance(n.iter, (ast.Tuple, ast.List)) else [])
+        elif isinstance(n, ast.With):
+            for item in n.items:
+                if item.optional_vars is not None:
+                    _add_target(item.optional_vars, out)
+        elif isinstance(n, ast.ExceptHandler):
+            if n.name:
+                out.add(n.name)
+        for attr in ("body", "orelse", "finalbody", "handlers"):
+            stack.extend(getattr(n, attr, []) or [])
+    return out
+
+
+def _check_scope(body, available, path, errors):
+    """Report every name loaded in this scope that nothing defines. Nested functions see this
+    scope's names; nested classes do not (Python's rule)."""
+    names = available | _bound_names(body)
+    for stmt in body:
+        errors = _walk_names(stmt, names, path, errors)
+    return errors
+
+
+def _walk_names(node, names, path, errors):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        args = [a.arg for a in node.args.args + node.args.kwonlyargs + node.args.posonlyargs]
+        if node.args.vararg:
+            args.append(node.args.vararg.arg)
+        if node.args.kwarg:
+            args.append(node.args.kwarg.arg)
+        inner = names | set(args)
+        for d in node.args.defaults + node.args.kw_defaults:
+            if d is not None:
+                errors = _walk_names(d, inner, path, errors)
+        for d in node.decorator_list:
+            errors = _walk_names(d, names, path, errors)
+        return _check_scope(node.body, inner, path, errors)
+    if isinstance(node, ast.Lambda):
+        a = node.args
+        args = [x.arg for x in a.args + a.kwonlyargs + a.posonlyargs]
+        inner = names | set(args)
+        errors = _walk_names(node.body, inner, path, errors)
+        for d in a.defaults + a.kw_defaults:
+            if d is not None:
+                errors = _walk_names(d, inner, path, errors)
+        return errors
+    if isinstance(node, ast.ClassDef):
+        for d in node.decorator_list + node.bases:
+            errors = _walk_names(d, names, path, errors)
+        return _check_scope(node.body, names, path, errors)
+    if isinstance(node, ast.Global):
+        return errors                        # resolved at module level: checked there
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+        inner = set(names)
+        for g in node.generators:
+            _add_target(g.target, inner)
+            errors = _walk_names(g.iter, inner, path, errors)
+            for cond in g.ifs:
+                errors = _walk_names(cond, inner, path, errors)
+        if isinstance(node, ast.DictComp):
+            errors = _walk_names(node.key, inner, path, errors)
+            errors = _walk_names(node.value, inner, path, errors)
+        else:
+            errors = _walk_names(node.elt, inner, path, errors)
+        return errors
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        if node.id not in names and node.id not in _BUILTINS:
+            errors += fail("%s:%d: %r is used but never defined" % (os.path.basename(path),
+                                                                   node.lineno, node.id))
+        return errors
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, ast.expr_context) or isinstance(child, ast.operator):
+            continue
+        errors = _walk_names(child, names, path, errors)
+    return errors
+
+
+def check_undefined_names(appdir):
+    errors = 0
+    for name in sorted(os.listdir(appdir)):
+        if not name.endswith(".py"):
+            continue
+        path = os.path.join(appdir, name)
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), path)
+        errors += _check_scope(tree.body, set(), path, 0)
+    print("checked %d modules for undefined names" % len([n for n in os.listdir(appdir)
+                                                          if n.endswith(".py")]))
+    return errors
 
 
 def main():
@@ -102,6 +267,9 @@ def main():
                 pass                      # already reported above
     print("checked %d activities + %d services" % (len(manifest.get("activities", [])),
                                                    len(manifest.get("services", []))))
+
+    errors += check_micropython(appdir)
+    errors += check_undefined_names(appdir)
 
     # 4. the icon (BadgeHub renders it, the launcher shows it)
     icon = os.path.join(appdir, "icon_64x64.png")

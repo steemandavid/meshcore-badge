@@ -9,16 +9,21 @@ The port must be a /dev/serial/by-id/ path: ttyACMx and ttyUSBx numbers are hand
 order, so they point at another badge after a replug.
 
     python3 tools/deploy.py /dev/serial/by-id/<id> [--app be.steeman.meshcore] [--check-only]
+                                        [--reboot]
 
-The app keeps running while this copies files over it, so restart it afterwards (or reboot the
-badge) to run the new code. The launcher's app list is refreshed at the end, so a newly
-installed app shows up without a power-cycle.
+The app keeps running while this copies files over it, so restart it afterwards, or pass
+--reboot: that syncs the filesystem, resets the badge, waits for it to come back and verifies
+the files a second time. The sync matters: a reset shortly after the copy, with the file
+system not yet committed, has left a half-written .py on the badge (and an app that only
+starts up to the point where the file ends). The launcher's app list is refreshed at the end,
+so a newly installed app shows up without a power-cycle.
 """
 import hashlib
 import os
 import re
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MARK = "MESHDEPLOY"
@@ -90,47 +95,10 @@ def remote_hashes(port, remote_app):
     return found
 
 
-def main():
-    args = sys.argv[1:]
-    app = "be.steeman.meshcore"
-    check_only = False
-    if "--app" in args:
-        i = args.index("--app")
-        app = args[i + 1]
-        del args[i:i + 2]
-    if "--check-only" in args:
-        args.remove("--check-only")
-        check_only = True
-    if len(args) != 1:
-        sys.exit(__doc__)
-    port = args[0]
-    if not port.startswith("/dev/serial/by-id/"):
-        sys.exit("%s is not a /dev/serial/by-id/ path; run `ls /dev/serial/by-id/` and use one of "
-                 "those (ttyACMx/ttyUSBx numbers change between sessions)." % port)
-    if not os.path.exists(port):
-        sys.exit("%s does not exist; run `ls /dev/serial/by-id/`" % port)
-
-    appdir = os.path.join(ROOT, app)
-    files = shippable(appdir)
-    if not files:
-        sys.exit("nothing to deploy in %s" % appdir)
-    remote_app = ":/apps/" + app
+def verify(port, appdir, files):
+    """Hash every file on the badge and compare. Returns the number of problems."""
+    remote_app = ":/apps/" + os.path.basename(appdir)
     local = {rel: hashlib.sha256(open(path, "rb").read()).hexdigest() for rel, path in files}
-
-    if check_only:
-        print("checking %s on the badge as %s" % (app, remote_app))
-    else:
-        print("deploying %s (%d files) to %s" % (app, len(files), port))
-        # Every directory first (the app folder itself included), so a file copy never lands in
-        # a folder that does not exist yet. mkdir fails when it already exists: fine.
-        dirs = sorted({os.path.dirname(rel) for rel, _ in files})
-        for d in [""] + [d for d in dirs if d]:
-            mpremote(port, "fs", "mkdir", "%s/%s" % (remote_app, d) if d else remote_app)
-        for rel, path in files:
-            rc, out = mpremote(port, "fs", "cp", path, "%s/%s" % (remote_app, rel))
-            if rc != 0:
-                sys.exit("could not copy %s:\n%s" % (rel, out.strip()))
-
     found = remote_hashes(port, remote_app)
     bad = 0
     for rel, digest in local.items():
@@ -146,12 +114,88 @@ def main():
     for rel in stale:
         print("  extra    %s (on the badge, not in the source tree)" % rel)
     if bad or stale:
-        sys.exit("\n%d file(s) not verified, %d extra" % (bad, len(stale)))
-    print("app on the badge matches the source tree (%d files)" % len(local))
-    if not check_only:
+        print("\n%d file(s) not verified, %d extra" % (bad, len(stale)))
+    else:
+        print("app on the badge matches the source tree (%d files)" % len(local))
+    return bad + len(stale)
+
+
+def reboot_and_wait(port):
+    """Sync, reset the badge, and wait until its REPL answers again."""
+    mpremote(port, "exec", "import os, time\ntry:\n    os.sync()\nexcept Exception as e:\n"
+             "    print('sync skipped:', e)\ntime.sleep_ms(500)\nimport machine\nmachine.reset()")
+    print("rebooting, waiting for the badge")
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        time.sleep(3)
+        if not os.path.exists(port):
+            continue
+        rc, out = mpremote(port, "exec", "print('up', __import__('time').ticks_ms() // 1000)")
+        if rc == 0 and "up " in out:
+            time.sleep(3)              # let the boot services get going before the app starts
+            print("badge is back")
+            return True
+    print("the badge did not come back within 120 s")
+    return False
+
+
+def main():
+    args = sys.argv[1:]
+    app = "be.steeman.meshcore"
+    check_only = False
+    do_reboot = False
+    if "--app" in args:
+        i = args.index("--app")
+        app = args[i + 1]
+        del args[i:i + 2]
+    if "--check-only" in args:
+        args.remove("--check-only")
+        check_only = True
+    if "--reboot" in args:
+        args.remove("--reboot")
+        do_reboot = True
+    if len(args) != 1:
+        sys.exit(__doc__)
+    port = args[0]
+    if not port.startswith("/dev/serial/by-id/"):
+        sys.exit("%s is not a /dev/serial/by-id/ path; run `ls /dev/serial/by-id/` and use one of "
+                 "those (ttyACMx/ttyUSBx numbers change between sessions)." % port)
+    if not os.path.exists(port):
+        sys.exit("%s does not exist; run `ls /dev/serial/by-id/`" % port)
+
+    appdir = os.path.join(ROOT, app)
+    files = shippable(appdir)
+    if not files:
+        sys.exit("nothing to deploy in %s" % appdir)
+    remote_app = ":/apps/" + app
+
+    if check_only:
+        print("checking %s on the badge as %s" % (app, remote_app))
+    else:
+        print("deploying %s (%d files) to %s" % (app, len(files), port))
+        # Every directory first (the app folder itself included), so a file copy never lands in
+        # a folder that does not exist yet. mkdir fails when it already exists: fine.
+        dirs = sorted({os.path.dirname(rel) for rel, _ in files})
+        for d in [""] + [d for d in dirs if d]:
+            mpremote(port, "fs", "mkdir", "%s/%s" % (remote_app, d) if d else remote_app)
+        for rel, path in files:
+            rc, out = mpremote(port, "fs", "cp", path, "%s/%s" % (remote_app, rel))
+            if rc != 0:
+                sys.exit("could not copy %s:\n%s" % (rel, out.strip()))
+
+    problems = verify(port, appdir, files)
+
+    if not check_only and not problems:
         # The launcher scans /apps only at boot and on refresh; without this a first install is
         # invisible until a power-cycle.
         mpremote(port, "exec", "from mpos import AppManager; AppManager.refresh_apps()")
+
+    if do_reboot and not problems:
+        if reboot_and_wait(port):
+            print("verifying again after the reboot")
+            problems = verify(port, appdir, files)
+    if problems:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
