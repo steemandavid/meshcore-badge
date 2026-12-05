@@ -929,20 +929,14 @@ class MeshCoreManager:
             return None
         return channel_share_uri(ch.name, ch.secret[:16])
 
-    def add_channel(self, name, psk_b64=""):
-        """Add a channel. Returns (ok, err).
-
-        What you get depends on what you type:
-          a name only            -> a public #channel (its key follows from the name)
-          a name + a key         -> a private channel. The key is base64 or 32 hex characters
-          a meshcore://channel/add link, in either field -> the channel the link names
-        """
+    def _prepare_channel(self, name, psk_b64):
+        """(channel, None) for what the two fields describe, or (None, reason)."""
         name = (name or "").strip()
         psk_b64 = (psk_b64 or "").strip()
         for field in (psk_b64, name):          # the link may be pasted in either field
             link_name, link_key, link_err = parse_channel_uri(field)
             if link_err:
-                return (False, link_err)
+                return (None, link_err)
             if link_name is not None:
                 other = (name if field is psk_b64 else psk_b64).strip()
                 # a label typed next to the link is kept; an empty field takes the link's name
@@ -951,23 +945,44 @@ class MeshCoreManager:
                 psk_b64 = link_key
                 break
         if not name:
-            return (False, "empty name")
+            return (None, "give the channel a name")
         if name.startswith("#"):
             psk_b64 = ""        # a '#' name is a public channel: the key follows from the name
         elif psk_b64:
             psk_b64, key_err = normalize_channel_key(psk_b64)
             if key_err:
-                return (False, key_err)
+                return (None, key_err)
         try:
             if psk_b64:
                 # explicit shared key -> private channel
-                ch = Channel.from_psk_base64(name, psk_b64)
-            else:
-                # bare name -> public hashtag channel with a name-derived key, so it
-                # interoperates with other nodes' "#<name>" channel (MeshCore convention)
-                ch = Channel.from_hashtag_name(name)
+                return (Channel.from_psk_base64(name, psk_b64), None)
+            # bare name -> public hashtag channel with a name-derived key, so it
+            # interoperates with other nodes' "#<name>" channel (MeshCore convention)
+            return (Channel.from_hashtag_name(name), None)
         except Exception as e:
-            return (False, "invalid channel (%s)" % e)
+            return (None, "invalid channel (%s)" % e)
+
+    def can_add_channel(self, name, psk_b64=""):
+        """(ok, err) for what add_channel() would do, without doing it: the form can ask
+        before it closes, and keep what was typed when something is wrong."""
+        ch, err = self._prepare_channel(name, psk_b64)
+        if ch is None:
+            return (False, err)
+        if self.get_channel(ch.name) is not None:
+            return (False, "you already have '%s'" % ch.name)
+        return (True, None)
+
+    def add_channel(self, name, psk_b64=""):
+        """Add a channel. Returns (ok, err).
+
+        What you get depends on what you type:
+          a name only            -> a public #channel (its key follows from the name)
+          a name + a key         -> a private channel. The key is base64 or 32 hex characters
+          a meshcore://channel/add link, in either field -> the channel the link names
+        """
+        ch, err = self._prepare_channel(name, psk_b64)
+        if ch is None:
+            return (False, err)
         if self.get_channel(ch.name) is not None:
             return (False, "channel '%s' already exists" % ch.name)
         self._channels.append(ch)

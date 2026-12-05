@@ -453,7 +453,7 @@ class MeshCoreHome(Activity):
         def _restore_focus():
             try:
                 if grp is not None and prev is not None:
-                    grp.focus_obj(prev)
+                    refocus(prev)
             except Exception:
                 pass
 
@@ -501,7 +501,7 @@ class MeshCoreHome(Activity):
         # Land the focus ring on the checkbox, so arrow-key users reach it first.
         try:
             if grp is not None:
-                grp.focus_obj(ack)
+                refocus(ack)
         except Exception:
             pass
 
@@ -808,8 +808,15 @@ class MeshCoreHome(Activity):
                 items.append(("Delete", lambda: self._ask_delete_channel(name)))
             menu(name, items)
         else:
-            from mpos.ui import topmenu
-            topmenu.toggle_drawer()      # nothing of ours to offer: the system menu after all
+            # Nothing of ours to offer: the system drawer after all. It may only be asked while
+            # the gating is off, because toggle_drawer() itself calls this method back when the
+            # gating is on (which recursed until the stack ran out).
+            InputManager.set_drawer_open_disabled(False)
+            try:
+                from mpos.ui import topmenu
+                topmenu.toggle_drawer()
+            finally:
+                InputManager.set_drawer_open_disabled(True, cb=self._on_menu)
 
     # --- lifecycle ---------------------------------------------------------- #
     def _refresh_all(self):
@@ -1473,6 +1480,13 @@ class AddChannelActivity(Activity):
     def _add(self):
         name = (self.name_ta.get_text() or "").strip()
         key = (self.key_ta.get_text() or "").strip()
+        if not name and not key:
+            self._cancel()
+            return
+        ok, err = MeshCoreManager.get_instance().can_add_channel(name, key)
+        if not ok:
+            notice(err)                 # the form stays open, with what was typed
+            return
         self.setResult(True, {"name": name, "key": key})
         self.finish()
 

@@ -181,6 +181,14 @@ def test_private_channel_and_favorites():
     _assert(other.add_channel("team link", "  " + uri + " ")[0])
     _assert(other.get_channel("team link").secret == ch.secret)
     _assert(not other.add_channel("", "meshcore://channel/add?secret=00")[0])
+    # a form can ask first, and nothing is added by asking
+    _assert(other.can_add_channel("team", uri) == (True, None))
+    _assert(other.can_add_channel("team link", uri) == (False, "you already have 'team link'"))
+    _assert(other.can_add_channel("crew", "") == (True, None))    # a bare name is a #channel
+    _assert(other.can_add_channel("", "")[0] is False)
+    _assert(not other.can_add_channel("", "nope")[0])
+    _assert(other.can_add_channel("x", "0123456789abcdef0123456789abcdef") == (True, None))
+    _assert(other.get_channel("team") is None)
     _assert(not other.add_channel("bad", "meshcore://contact/add?name=x")[0])
     ok, err = m.add_channel("bad", "not a key")
     _assert(not ok and err)

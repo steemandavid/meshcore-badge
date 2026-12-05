@@ -58,6 +58,9 @@ MICROPYTHON_LACKS = (
     ".isalnum(", ".isnumeric(", ".title(", ".casefold(", ".swapcase(", ".zfill(",
     ".removeprefix(", ".removesuffix(", ".expandtabs(", ".format_map(", "unicodedata",
     "functools.", "itertools.", "collections.", "datetime.",
+    # the LVGL binding of that build: the group object has no focus_obj (lv.group_focus_obj()
+    # is the call), so this did nothing at all, silently
+    ".focus_obj(",
 )
 
 

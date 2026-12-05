@@ -202,20 +202,21 @@ def list_row(parent, title, on_open, sub=None, badge=0, buttons=(), icon=None, o
 
 
 def _focused():
-    grp = lv.group_get_default()
     try:
+        grp = lv.group_get_default()
         return grp.get_focused() if grp is not None else None
     except Exception:
         return None
 
 
 def refocus(obj):
+    """Give the input focus to a widget. (lv.group_focus_obj(): this LVGL binding's group
+    object has no focus_obj method, so a call to that silently does nothing.)"""
     try:
-        grp = lv.group_get_default()
-        if grp is not None and obj is not None and obj.is_valid():
-            grp.focus_obj(obj)
-    except Exception:
-        pass
+        if obj is not None and obj.is_valid():
+            lv.group_focus_obj(obj)
+    except Exception as e:
+        print("MeshCore: could not move the focus:", repr(e))
 
 
 def dialog(text, actions, title=None):
