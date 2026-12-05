@@ -1,0 +1,80 @@
+"""Small JSON file store for data that is too big or too often written for the preferences
+file: chat histories, per conversation one file.
+
+Writes go to a temporary file first and are then renamed over the target, so a power loss or
+reset in the middle of a write leaves either the previous content or the new one, never half a
+file (NF-5).
+
+Pure Python and desktop-testable: the folder is given, and `os.rename`/`os.remove` are all it
+needs from the platform.
+"""
+
+import os
+
+
+def safe_name(s):
+    """A filename-safe version of a key (a channel name or a hex public key)."""
+    out = []
+    for b in str(s).encode("utf-8"):
+        c = chr(b)
+        if (c.isalnum() and b < 128) or c in "-_.":
+            out.append(c)
+        else:
+            out.append("_%02x" % b)
+    return "".join(out)[:80]
+
+
+def atomic_write(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    try:
+        os.rename(tmp, path)        # littlefs replaces the target in one step
+    except OSError:
+        # A filesystem whose rename refuses to overwrite: fall back to remove + rename,
+        # which is two steps, but still never leaves a half-written file.
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        os.rename(tmp, path)
+
+
+class Store:
+    """load(name, default) / save(name, data) of JSON documents in one folder."""
+
+    def __init__(self, folder, json_module=None):
+        self.folder = folder
+        if json_module is None:
+            import json as json_module   # ujson on the badge is imported as json as well
+        self._json = json_module
+        try:
+            os.mkdir(folder)
+        except OSError:
+            pass                        # already there
+
+    def path(self, name):
+        return "%s/%s.json" % (self.folder, safe_name(name))
+
+    def load(self, name, default):
+        try:
+            with open(self.path(name), "r") as f:
+                return self._json.load(f)
+        except Exception:
+            return default
+
+    def save(self, name, data):
+        """Returns True when the file is on disk. Never raises: a failed history write must not
+        take the radio worker down with it."""
+        try:
+            atomic_write(self.path(name), self._json.dumps(data))
+            return True
+        except Exception as e:
+            print("MeshCore: could not save %s: %s" % (name, e))
+            return False
+
+    def remove(self, name):
+        try:
+            os.remove(self.path(name))
+        except OSError:
+            pass

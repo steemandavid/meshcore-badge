@@ -1,0 +1,179 @@
+"""User settings of the MeshCore app: names, defaults and validation.
+
+Pure Python, so it is testable on the desktop. The storage is anything that looks like
+MicroPythonOS's SharedPreferences (get_int/get_string/get_bool/get_list and an editor with
+put_*/commit); the manager passes the real one, the tests a dict.
+
+Values are only accepted when they are valid: a corrupt or hand-edited preferences file must
+never leave the app with, say, zero send attempts or an advert every minute.
+"""
+
+import meshcore_presets
+
+DEFAULT_QUICK_MESSAGES = ["OK", "Yes", "No", "On my way", "Where are you?", "Come to the bar"]
+MIN_AUTO_ADVERT_H = 3          # NF-6: never flood an advert more often than this
+
+# name -> (type, default)
+DEFAULTS = {
+    # DMs: sends per round (1..4: the attempt counter on the air has 2 bits), see plan_retry()
+    "dm_attempts": (int, 4),
+    "retry_after_s": (int, 15),
+    "max_messages": (int, 200),
+    # 0 = off; otherwise hours between automatic flood adverts
+    "auto_advert_h": (int, 0),
+    # a message that arrives while the app is not in front lights the LEDs in a colour per kind
+    "led_notify": (bool, True),
+    "quick_messages": (list, list(DEFAULT_QUICK_MESSAGES)),
+    # title of a meshcore_presets.PRESETS entry, or None when custom_radio is in use
+    "preset": (str, meshcore_presets.DEFAULT_PRESET),
+    # {"freq": MHz, "sf": n, "bw": kHz, "cr": n, "power": dBm}; only valid when preset is None
+    "custom_radio": (dict, None),
+    "tx_power": (int, 22),
+}
+
+MAX_QUICK_MESSAGES = 12
+MAX_QUICK_LEN = 150
+_RANGES = {
+    "dm_attempts": (1, 4),
+    "retry_after_s": (5, 120),
+    "max_messages": (20, 500),
+    "auto_advert_h": (0, 24 * 30),
+    "tx_power": (0, 22),
+}
+
+
+class Settings:
+    """Read/write access to the settings, with defaults and validation.
+
+    prefs: an object with get_int(key, default), get_string, get_bool, get_list, get_dict
+    and edit() -> editor(put_int, put_string, put_bool, put_list, put_dict, commit).
+    """
+
+    def __init__(self, prefs):
+        self._prefs = prefs
+
+    def get(self, name):
+        """The setting, or its default when it is missing or not valid."""
+        typ, default = DEFAULTS[name]
+        try:
+            raw = self._read(name, typ, default)
+        except Exception:
+            return default
+        return self._clean(name, raw, default)
+
+    def set(self, name, value):
+        """Validate and store a setting. Returns (ok, error_or_None)."""
+        if name not in DEFAULTS:
+            return (False, "unknown setting")
+        typ, default = DEFAULTS[name]
+        try:
+            cleaned = self._clean(name, value, None)
+        except ValueError as e:
+            return (False, str(e) or "invalid value")
+        try:
+            ed = self._prefs.edit()
+            if typ is int:
+                ed.put_int(name, cleaned)
+            elif typ is bool:
+                ed.put_bool(name, cleaned)
+            elif typ is str:
+                ed.put_string(name, cleaned)
+            else:
+                if typ is list:
+                    ed.put_list(name, cleaned)
+                else:
+                    ed.put_dict(name, cleaned)
+            ed.commit()
+        except Exception as e:
+            return (False, str(e))
+        return (True, None)
+
+    def _read(self, name, typ, default):
+        p = self._prefs
+        if typ is int:
+            return p.get_int(name, default)
+        if typ is bool:
+            return p.get_bool(name, default)
+        if typ is str:
+            return p.get_string(name, default)
+        if typ is list:
+            return p.get_list(name, default)
+        return p.get_dict(name, default)
+
+    @staticmethod
+    def _clean(name, value, default):
+        """The validated value; raises ValueError when it cannot be used at all."""
+        typ, _ = DEFAULTS[name]
+        if name in _RANGES:
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                if default is None:
+                    raise ValueError("%s must be a number" % name)
+                return default
+            lo, hi = _RANGES[name]
+            if name == "auto_advert_h" and 0 < v < MIN_AUTO_ADVERT_H:
+                # NF-6: a flood advert more often than every 3 hours is not allowed. An old or
+                # hand-edited value below the floor means "off", never "every hour".
+                v = 0 if default is not None else lo
+                if default is None:
+                    raise ValueError("automatic adverts: 0 (off), or at least %d hours"
+                                     % MIN_AUTO_ADVERT_H)
+            if v < lo or v > hi:
+                if default is None:
+                    raise ValueError("%s must be %d to %d" % (name, lo, hi))
+                return default
+            return v
+        if typ is bool:
+            return bool(value)
+        if name == "quick_messages":
+            return clean_quick_messages(value, default)
+        if name == "preset":
+            if value is None or value == "":
+                return None
+            if value not in meshcore_presets.preset_titles():
+                raise ValueError("unknown preset")
+            return value
+        if name == "custom_radio":
+            if value is None:          # no custom configuration: the preset is used
+                return None
+            ok, err = meshcore_presets.check_radio(value)
+            if not ok:
+                raise ValueError(err)
+            return dict(value)
+        raise ValueError("unknown setting")
+
+    # --- derived settings ------------------------------------------------- #
+    def radio(self):
+        """The radio parameters in use: a dict {"freq", "sf", "bw", "cr", "power"}.
+
+        A custom configuration wins over the preset; a preset supplies everything except the
+        transmit power."""
+        custom = self.get("custom_radio")
+        if custom and self.get("preset") is None:
+            out = dict(custom)
+            out.setdefault("power", self.get("tx_power"))
+            return out
+        radio = dict(meshcore_presets.preset_radio(self.get("preset")))
+        radio["power"] = self.get("tx_power")
+        return radio
+
+
+def clean_quick_messages(value, default=None):
+    """A tidy quick-message list: stripped, non-empty, no duplicates, capped in count and size."""
+    if not isinstance(value, (list, tuple)):
+        if default is None:
+            raise ValueError("quick messages must be a list")
+        return default
+    out = []
+    for item in value:
+        if not isinstance(item, str):
+            continue                       # a corrupted entry is dropped, not stringified
+        text = item.strip()
+        if text and text not in out:
+            out.append(text[:MAX_QUICK_LEN])
+        if len(out) >= MAX_QUICK_MESSAGES:
+            break
+    if not out and default is not None:
+        return default
+    return out

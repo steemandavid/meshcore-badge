@@ -160,3 +160,97 @@ def contact_share_uri(name, public_key_hex, node_type=ADV_TYPE_CHAT):
     """Build the meshcore:// contact-card URI to render as a QR / share as text."""
     return "meshcore://contact/add?name=%s&public_key=%s&type=%d" % (
         _url_quote(name), public_key_hex, node_type & 0xFF)
+
+
+# --------------------------------------------------------------------------- #
+# Channel links (docs/qr_codes.md): meshcore://channel/add?name=<url>&secret=<32 hex>
+# The secret is 16 bytes as 32 hex characters. The same key can also be handed over as
+# base64 (what this app and the firmware store), so both spellings are accepted.
+# --------------------------------------------------------------------------- #
+_HEX = "0123456789abcdefABCDEF"
+
+
+def _url_unquote(s):
+    """Decode a URL query value ('+' = space, %XX = byte) to text."""
+    b = (s or "").encode() if isinstance(s, str) else bytes(s)
+    out = bytearray()
+    i = 0
+    while i < len(b):
+        c = b[i]
+        if c == 0x2B:                                  # plus sign
+            out.append(0x20)
+        elif c == 0x25 and i + 2 < len(b):             # percent escape
+            try:
+                out.append(int(b[i + 1:i + 3], 16))
+                i += 2
+            except ValueError:
+                out.append(c)
+        else:
+            out.append(c)
+        i += 1
+    try:
+        return str(bytes(out), "utf-8")
+    except Exception:
+        return "".join(chr(c) for c in out)
+
+
+def _query(uri):
+    """{key: raw value} of the query string; the first occurrence of a key wins."""
+    out = {}
+    q = uri.split("?", 1)[1] if "?" in uri else ""
+    for part in q.split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k and k not in out:
+                out[k] = v
+    return out
+
+
+def normalize_channel_key(text):
+    """(psk_base64, err): a channel key as base64, from base64 or from 32 hex characters."""
+    text = (text or "").strip()
+    if not text:
+        return ("", None)
+    try:
+        import binascii
+        if len(text) == 32 and all(c in _HEX for c in text):
+            raw = binascii.unhexlify(text)
+            return (str(binascii.b2a_base64(raw), "ascii").strip(), None)
+        raw = binascii.a2b_base64(text.encode("ascii") if isinstance(text, str) else text)
+        if len(raw) in (16, 32):
+            return (text, None)
+        return ("", "the key must be 16 or 32 bytes")
+    except Exception:
+        return ("", "not a valid key (base64, or 32 hex characters)")
+
+
+def parse_channel_uri(uri):
+    """(name, psk_base64, err) from a meshcore://channel/add link.
+
+    (None, None, None) when the text is not a channel link at all; (None, None, reason) when
+    it looks like one but cannot be used. A link whose name starts with '#' names a public
+    hashtag channel: its key follows from the name, so the link's secret is ignored."""
+    text = (uri or "").strip()
+    low = text.lower()
+    if "meshcore://" not in low:
+        return (None, None, None)
+    text = text[low.index("meshcore://"):]
+    low = text.lower()
+    if not low.startswith("meshcore://channel/add"):
+        return (None, None, "not a channel link")
+    q = _query(text)
+    name = _url_unquote(q.get("name", "")).strip()
+    if not name:
+        return (None, None, "the link has no channel name")
+    if name.startswith("#"):
+        return (name, "", None)
+    psk, err = normalize_channel_key(q.get("secret", ""))
+    if err or not psk:
+        return (None, None, "the link has no valid channel key")
+    return (name, psk, None)
+
+
+def channel_share_uri(name, secret16):
+    """The meshcore://channel/add link for a private channel (secret = its 16-byte key)."""
+    return "meshcore://channel/add?name=%s&secret=%s" % (
+        _url_quote(name), bytes(secret16).hex())

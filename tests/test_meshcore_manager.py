@@ -1,0 +1,222 @@
+"""Desktop CPython tests for MeshCoreManager's logic that needs no radio: the radio watchdog,
+the DM retry rounds, and what must stop when a contact is removed.
+
+Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_manager.py
+
+The manager imports machine/mpos when it can and goes to "simulation mode" without them, so
+these run anywhere.
+"""
+
+import time
+
+if not hasattr(time, "ticks_ms"):          # MicroPython API, absent on desktop CPython
+    time.ticks_ms = lambda: int(time.time() * 1000)
+    time.ticks_diff = lambda a, b: a - b
+
+import meshcore_manager as mm
+from meshcore_manager import MeshCoreManager, plan_retry
+
+
+def _assert(c, m=""):
+    if not c:
+        raise AssertionError(m)
+
+
+def _fresh():
+    MeshCoreManager._instance = None
+    return MeshCoreManager.get_instance()
+
+
+def test_reinit_waits_for_a_running_bringup():
+    m = _fresh()
+    m._bringup_in_progress = True          # the radio init thread is configuring the chip
+    m._attempt_reinit(10 ** 12)
+    _assert(m._reinit_count == 0, "the watchdog reset the radio under a running bring-up")
+    m._bringup_in_progress = False
+    m._attempt_reinit(10 ** 12)            # (fails on a desktop: no radio. That is fine)
+    _assert(m._reinit_count == 1)
+    _assert(m._bringup_in_progress is False, "the flag must be released after a failed re-init")
+    m._attempt_reinit(10 ** 12)            # within the back-off window: rate limited
+    _assert(m._reinit_count == 1)
+    print("watchdog vs bring-up: ok")
+
+
+def _rec(attempt, direct):
+    return {"kind": "dm", "pubkey": "ab" * 32, "attempt": attempt, "direct": direct, "acks": []}
+
+
+def test_dm_retry_rounds():
+    # flood round: 4 sends, then the message is failed
+    _assert(plan_retry(_rec(0, False)) == ("resend", False))
+    _assert(plan_retry(_rec(2, False)) == ("resend", False))
+    _assert(plan_retry(_rec(3, False)) == ("give_up", False))
+    # direct round: the route survives a single miss, only the last miss clears it
+    _assert(plan_retry(_rec(0, True)) == ("resend", False))
+    _assert(plan_retry(_rec(2, True)) == ("resend", False))
+    _assert(plan_retry(_rec(3, True)) == ("resend", True))
+    # configurable, within the 2 bits the attempt field has on the air
+    _assert(plan_retry(_rec(0, False), 1) == ("give_up", False))
+    _assert(plan_retry(_rec(0, True), 1) == ("resend", True))
+    _assert(plan_retry(_rec(1, True), 2) == ("resend", True))
+    _assert(plan_retry(_rec(0, False), 9) == ("resend", False))
+    _assert(plan_retry(_rec(2, False), 9) == ("resend", False))
+    _assert(plan_retry(_rec(3, False), 9) == ("give_up", False))
+    print("retry rounds: ok")
+
+
+def test_retry_tick_walks_the_rounds():
+    m = _fresh()
+    pub = "cd" * 32
+    m._contacts[pub] = {"pubkey": pub, "name": "other", "path": b"\x11", "path_raw": 1}
+    sent = []
+    m._tx_dm = lambda rec: sent.append((rec["attempt"], bool(m._contacts[pub].get("path"))))
+    old = mm.DM_MAX_SENDS
+    msg = {"text": "hi"}
+    rec = {"kind": "dm", "pubkey": pub, "msg": msg, "attempt": 3, "direct": True,
+           "sent_ms": mm.MeshCoreManager._now_ms() - 99999, "acks": []}
+    m._retries.append(rec)
+    m._retry_tick()
+    _assert(sent == [(0, False)], sent)             # route cleared, round restarts as flood
+    _assert(m._contacts[pub]["path"] is None and rec in m._retries)
+    # the flood round runs out of attempts -> failed, not resent
+    for attempt in (0, 1, 2, 3):
+        rec.update({"attempt": attempt, "direct": False,
+                    "sent_ms": mm.MeshCoreManager._now_ms() - 99999})
+        m._retry_tick()
+    _assert([s[0] for s in sent] == [0, 1, 2, 3], sent)
+    _assert(msg.get("failed") is True and not m._retries)
+    # too soon: nothing is resent before the retry period
+    sent[:] = []
+    rec2 = {"kind": "dm", "pubkey": pub, "msg": {}, "attempt": 0, "direct": True,
+            "sent_ms": mm.MeshCoreManager._now_ms(), "acks": []}
+    m._retries.append(rec2)
+    m._retry_tick()
+    _assert(sent == [] and m._retries == [rec2])
+    print("retry tick: ok")
+
+
+def test_removing_a_contact_stops_its_pending_dm():
+    m = _fresh()
+    pub = "ef" * 32
+    other = "99" * 32
+    m._contacts[pub] = {"pubkey": pub, "name": "gone"}
+    m._contacts[other] = {"pubkey": other, "name": "stays"}
+    msg, msg2 = {"text": "a"}, {"text": "b"}
+    rec = {"kind": "dm", "pubkey": pub, "msg": msg, "attempt": 0, "acks": ["aa", "ab"]}
+    rec2 = {"kind": "dm", "pubkey": other, "msg": msg2, "attempt": 0, "acks": ["cc"]}
+    m._retries += [rec, rec2]
+    m._pending_acks.update({"aa": (pub, msg), "ab": (pub, msg), "cc": (other, msg2)})
+    m._pending_order += ["aa", "ab", "cc"]
+    _assert(m.remove_contact(pub))
+    _assert(m._retries == [rec2], "the removed contact's DM is still going to be resent")
+    _assert(sorted(m._pending_acks) == ["cc"] and m._pending_order == ["cc"])
+    # an ack for the removed contact is simply ignored now
+    _assert(m._mark_delivered(b"\xaa\xaa\xaa\xaa") is False)
+    print("remove contact: ok")
+
+
+def test_text_limit():
+    _assert(mm.MAX_TEXT_LEN == 150)
+    _assert(mm.check_text("x" * 150) is None)
+    _assert(mm.check_text("  ok  ") is None and mm.check_text("   ") == "empty message")
+    _assert("characters" in mm.check_text("x" * 151))
+    _assert("characters" in mm.check_text("ok\n" + "y" * 151))
+    # 150 accented characters are 300 bytes: too long for the firmware, so refused by size
+    _assert("bytes" in mm.check_text("\u00e9" * 150), mm.check_text("\u00e9" * 150))
+    _assert(mm.check_text("\u00e9" * 80) is None)
+    print("text limit: ok")
+
+
+def test_channel_history_survives_a_restart():
+    import tempfile
+    d = tempfile.mkdtemp(prefix="meshcore_hist_")
+    mm.HISTORY_DIR = d
+    try:
+        m = _fresh()
+        _assert(m.add_channel("test", "")[0])
+        m.send_group_text("#test", "first")
+        _assert(m._dirty_channels == {"#test"})
+        m._last_hist_flush_ms = 0
+        m._flush_channels()
+        _assert(not m._dirty_channels)
+        _assert(not [n for n in __import__("os").listdir(d) if n.endswith(".tmp")])
+        again = _fresh()                        # a new boot
+        _assert(again.add_channel("test", "")[0])
+        _assert([x["text"] for x in again.get_messages("#test")] == ["first"])
+        # the Chats tab: newest conversation first, unread counted, contacts included
+        again._bump_unread("#test")
+        pub = "12" * 32
+        again._contacts[pub] = {"pubkey": pub, "name": "alice"}
+        again._dm_messages[pub] = [{"ts": 2**32, "text": "hi", "incoming": True, "sender": "alice"}]
+        convs = again.get_conversations()
+        _assert([c["key"] for c in convs] == [pub, "#test", "Public"], convs)
+        _assert(convs[0]["kind"] == "dm" and convs[0]["last_text"] == "alice: hi")
+        _assert(convs[1]["unread"] == 1 and convs[1]["last_text"] == "badge: first", convs[1])
+        _assert(convs[2]["last_ts"] == 0)          # never used: sorts last
+        again.mark_all_read()
+        _assert(not again._unread)
+        # removing a channel removes its history file
+        _assert(again.remove_channel("#test"))
+        third = _fresh()
+        _assert(third.add_channel("test", "")[0] and third.get_messages("#test") == [])
+    finally:
+        mm.HISTORY_DIR = None
+    print("channel history: ok")
+
+
+def test_private_channel_and_favorites():
+    m = _fresh()
+    ok, err = m.create_private_channel("crew")
+    _assert(ok, err)
+    ch = m.get_channel("crew")
+    _assert(ch is not None and ch.kind == "private" and ch.psk_b64)
+    uri = m.channel_uri("crew")
+    _assert(uri.startswith("meshcore://channel/add?name=crew&secret="))
+    _assert(m.channel_uri("Public") is not None)
+    other = _fresh()
+    _assert(other.add_channel(uri)[0], "joining from the link failed")   # name comes from the link
+    _assert(other.get_channel("crew").secret == ch.secret)
+    _assert(not other.add_channel("crew", uri)[0])                       # already there
+    # the link in the key field, with the name typed next to it
+    _assert(other.add_channel("team link", "  " + uri + " ")[0])
+    _assert(other.get_channel("team link").secret == ch.secret)
+    _assert(not other.add_channel("", "meshcore://channel/add?secret=00")[0])
+    _assert(not other.add_channel("bad", "meshcore://contact/add?name=x")[0])
+    ok, err = m.add_channel("bad", "not a key")
+    _assert(not ok and err)
+    _assert(m.add_channel("x", "")[0] and m.get_channel("#x").kind == "hashtag")
+    _assert(m.channel_uri("nothing") is None)
+    # favorites sort first and survive a reload of the contact list
+    for name, pub in (("zoe", "aa" * 32), ("amy", "bb" * 32)):
+        _assert(m.add_contact(pub, name)[0])
+    _assert(m.set_favorite("aa" * 32, True))
+    _assert([c["name"] for c in m.get_contacts()] == ["zoe", "amy"])
+    _assert(m.is_favorite("aa" * 32) and not m.is_favorite("bb" * 32))
+    print("private channels and favorites: ok")
+
+
+def test_discovered_keeps_every_node_type():
+    import struct
+    m = _fresh()
+    for pk0, kind, name in ((0xA1, 2, "Repeater"), (0xB2, 3, "Room"), (0xC3, 4, "Sensor"),
+                            (0xD4, 1, "Chat"), (0xE5, 1, "")):
+        payload = bytes([pk0]) + bytes(range(31)) + struct.pack("<I", 1) + b"\x00" * 64 \
+            + bytes([kind | 0x80]) + name.encode()
+        pkt = mm.MeshCorePacket(mm.make_header(mm.ROUTE_TYPE_FLOOD, mm.PAYLOAD_TYPE_ADVERT),
+                                mm.encode_path_len(0), b"", payload)
+        m._ingest(pkt.to_bytes(), rssi=-90, snr=5)
+    found = {n["type_name"]: n for n in m.get_discovered()}
+    _assert(set(found) == {"repeater", "room", "sensor", "chat"}, found)
+    _assert(found["chat"]["name"] != "" and len(found) == 4)
+    # only chat nodes become contacts; the others say why they cannot
+    _assert(m.add_contact(found["chat"]["pubkey"])[0])
+    print("discovered: ok")
+
+
+if __name__ == "__main__":
+    n = 0
+    for name, fn in sorted(list(globals().items())):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            n += 1
+    print("%d/%d tests passed" % (n, n))

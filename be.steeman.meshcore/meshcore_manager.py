@@ -29,7 +29,9 @@ from meshcore_packet import (MeshCorePacket, make_header, encode_path_len,
                              PAYLOAD_TYPE_ACK)
 from meshcore_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
 from meshcore_advert import (parse_advert, build_advert_appdata, advert_signed_message,
-                             assemble_advert_payload, ADV_TYPE_CHAT, contact_share_uri)
+                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_NAMES,
+                             contact_share_uri, channel_share_uri, parse_channel_uri,
+                             normalize_channel_key)
 # Import siblings at module load (while the app dir is on sys.path) and reference them by
 # attribute later. A lazy `from meshcore_crypto import ...` inside a function runs after the
 # app dir has left sys.path and fails on MicroPython ("no module named ..."); an attribute
@@ -38,7 +40,13 @@ import meshcore_crypto   # noqa: F401
 import meshcore_dm       # noqa: F401
 import meshcore_radio    # noqa: F401
 import meshcore_version  # noqa: F401
+import meshcore_settings  # noqa: F401
+import meshcore_presets   # noqa: F401
+import meshcore_store     # noqa: F401
 
+# The radio parameters come from the settings (a MeshCore preset, or custom values; see
+# meshcore_presets). This is the default: EU/UK (Narrow), the MeshCore configuration used in
+# Belgium, and what v0.6.0 had compiled in.
 MESHCORE_RADIO = dict(
     freq=869.618, bw=62.5, sf=8,
     cr=8,   # 4/8 -- the MeshCore config used in Belgium (must match the local network)
@@ -50,6 +58,54 @@ MESHCORE_RADIO = dict(
     currentLimit=140.0, power=22,
 )
 
+# Chat histories live in their own files under the app's prefs folder (one per conversation,
+# written atomically), not in the preferences file. Tests point this at a temp folder.
+HISTORY_DIR = None
+
+class _MemoryPrefs:
+    """In-memory stand-in for SharedPreferences where mpos is not available (desktop tests)."""
+
+    def __init__(self):
+        self.data = {}
+
+    def get_int(self, k, d=None):
+        return self.data.get(k, d)
+
+    def get_bool(self, k, d=None):
+        return self.data.get(k, d)
+
+    def get_string(self, k, d=None):
+        return self.data.get(k, d)
+
+    def get_list(self, k, d=None):
+        return self.data.get(k, d)
+
+    def get_dict(self, k, d=None):
+        return self.data.get(k, d)
+
+    def edit(self):
+        prefs = self
+
+        class _Ed:
+            def __getattr__(self, name):
+                if not name.startswith("put_") and not name.startswith("remove_"):
+                    raise AttributeError(name)
+
+                def _put(key, value=None, *rest):
+                    if name.startswith("remove_"):
+                        prefs.data.pop(key, None)
+                    else:
+                        prefs.data[key] = value
+                return _put
+
+            def commit(self):
+                return True
+        return _Ed()
+
+
+_FALLBACK_PREFS = None       # one shared in-memory store where mpos is unavailable (desktop)
+
+
 class _DummyLock:
     """No-op lock for desktop simulation / ports without _thread."""
     def acquire(self, *a):
@@ -60,7 +116,10 @@ class _DummyLock:
 
 
 MAX_PACKETS = 100       # raw log cap
-MAX_MESSAGES = 200      # per-channel history cap
+MAX_MESSAGES = 200      # per-conversation history cap (default of the max_messages setting)
+MAX_TEXT_BYTES = 160    # the firmware's MAX_TEXT_LEN: a longer text can never be sent
+HIST_FLUSH_MS = 5000    # channel histories are written at most this often (flash wear)
+LED_MS = 3000           # how long a message lights the LEDs
 MAX_NODES = 100         # learned-companions cap (RAM; a busy camp adverts many badges)
 # Resends. A byte-identical packet is useless: every node keeps a "seen" table of packet
 # hashes, so repeaters refuse to re-flood it and the recipient drops it before it can even
@@ -71,7 +130,47 @@ MAX_NODES = 100         # learned-companions cap (RAM; a busy camp adverts many 
 # unique", BaseChatMesh.cpp).
 RETRY_AFTER_MS = 15000      # no ack (DM) / no repeater echo (channel) within this -> resend
 DM_MAX_SENDS = 4            # attempts 0..3 -- MeshCore keeps the attempt in 2 bits
+DM_MIN_SENDS = 1            # so "attempts" can be set from 1 to DM_MAX_SENDS
 CH_MAX_SENDS = 3
+MAX_TEXT_LEN = 150          # characters per message, the same limit as the official app
+
+
+def check_text(text):
+    """None when a text can be sent, else the reason it cannot.
+
+    150 characters is the limit the official app imposes; 160 bytes is what the firmware can
+    encrypt (MAX_TEXT_LEN). Accented characters and emoji take more than one byte, so both
+    are checked."""
+    text = (text or "").strip()
+    if not text:
+        return "empty message"
+    if len(text) > MAX_TEXT_LEN:
+        return "%d characters max" % MAX_TEXT_LEN
+    if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
+        return "%d bytes max (accented characters and emoji count double)" % MAX_TEXT_BYTES
+    return None
+
+
+def plan_retry(rec, max_sends=DM_MAX_SENDS):
+    """What to do with a DM that was not acked in time: ("resend", reset_path) or ("give_up", False).
+
+    A DM goes through at most two rounds of `max_sends` attempts:
+
+      * flood   -- there is no route to the contact yet, or the direct route was given up on;
+      * direct  -- the contact returned a path (PATH-return), so later attempts take it.
+
+    While a direct attempt still has attempts left, the route is kept: a lost packet is far more
+    common than a dead route, and a direct resend costs one hop's airtime against a flood's.
+    Only when the LAST direct attempt is not acked is the route declared dead: it is cleared and
+    the message goes back to flooding for a second round. When the last attempt of a flood
+    round fails, the message is failed. (v0.6.0 cleared the route after one single miss.)
+    """
+    limit = max(1, min(max_sends, DM_MAX_SENDS))
+    if rec["attempt"] + 1 < limit:
+        return ("resend", False)
+    if rec.get("direct"):
+        return ("resend", True)
+    return ("give_up", False)
 
 # Radio re-init rate limit. Doubles per consecutive failure, resets once RX is healthy --
 # see _attempt_reinit for why an unrecoverable radio must go quiet rather than keep resetting.
@@ -152,9 +251,158 @@ class MeshCoreManager:
         self._ch32_reset_count = 0                # CH32 expander LoRa resets attempted
         self._ch32_reset_fail_count = 0           # ... of which the readback did not confirm
         self._compat_autodisabled = False         # service was force-disabled this boot
+        self._dirty_channels = set()              # channel names with unsaved history
+        self._last_hist_flush_ms = 0              # rate limit for channel-history writes
+        self._last_advert_ms = None               # last (manual or automatic) advert
+        self._advert_thread_running = False       # guard: one advert signer at a time
         self._load_channels()
         self._seed_default_channels()
         self._load_contacts()
+        self._settings = meshcore_settings.Settings(self._prefs())
+        self._store = meshcore_store.Store(self._history_dir())
+        self._load_channel_histories()
+
+    # --- settings ------------------------------------------------------------ #
+    @staticmethod
+    def _prefs():
+        try:
+            from mpos import SharedPreferences
+            return SharedPreferences(NICKNAME_PREFS)
+        except Exception:
+            global _FALLBACK_PREFS
+            if _FALLBACK_PREFS is None:
+                _FALLBACK_PREFS = _MemoryPrefs()
+            return _FALLBACK_PREFS
+
+    @staticmethod
+    def _history_dir():
+        if HISTORY_DIR:
+            return HISTORY_DIR
+        try:
+            appdir = getattr(MeshCoreManager._prefs(), "appdir", "")
+            if appdir:
+                return "%s/history" % str(appdir).rstrip("/")
+        except Exception:
+            pass
+        return "/tmp/meshcore-badge-history"
+
+    def get_setting(self, name):
+        return self._settings.get(name)
+
+    RADIO_SETTINGS = ("preset", "custom_radio", "tx_power")   # changing one re-tunes the radio
+
+    def set_setting(self, name, value):
+        """Validate and store a setting. Returns (ok, err). A radio setting is applied live."""
+        ok, err = self._settings.set(name, value)
+        if ok:
+            self._notify("settings", name)
+            if name in self.RADIO_SETTINGS and self._running and not simulation_mode:
+                self.restart()          # bring-up reads the new parameters
+        return (ok, err)
+
+    def radio_info(self):
+        """What the radio is (to be) configured with: {"preset", "description", "power"}."""
+        r = self._settings.radio()
+        title = self.get_setting("preset")
+        return {"preset": title, "custom": title is None,
+                "description": meshcore_presets.describe(r), "power": r.get("power")}
+
+    def _dm_attempts(self):
+        return self._settings.get("dm_attempts")
+
+    def _retry_after_ms(self):
+        return self._settings.get("retry_after_s") * 1000
+
+    def _max_messages(self):
+        return self._settings.get("max_messages")
+
+    def _radio_kwargs(self):
+        return meshcore_presets.radio_kwargs(self._settings.radio())
+
+    def get_quick_messages(self):
+        return list(self.get_setting("quick_messages"))
+
+    def set_quick_messages(self, items):
+        return self.set_setting("quick_messages", items)
+
+    @staticmethod
+    def _on_ui_thread(fn):
+        """Run fn() on the LVGL thread (where the LEDs and the screen are touched)."""
+        try:
+            import lvgl
+            lv.async_call(lambda _p: fn(), None)
+        except Exception:
+            fn()
+
+    LED_COLORS = {"dm": (0, 200, 0), "channel": (0, 90, 220), "room": (160, 0, 200)}
+
+    def _flash_leds(self, kind):
+        """Light the badge's LEDs for a few seconds in the colour of the message kind. Like the
+        system notification, only when the app is not in front: on our own screen the chat
+        already shows the message."""
+        if not self.get_setting("led_notify"):
+            return
+        try:
+            from mpos import LightsManager, get_foreground_app
+            if get_foreground_app() == MESHCORE_APP or not LightsManager.is_available():
+                return
+            rgb = self.LED_COLORS.get(kind, self.LED_COLORS["channel"])
+
+            def _off():
+                try:
+                    LightsManager.clear()
+                    LightsManager.write()
+                except Exception:
+                    pass
+
+            def _on():
+                try:
+                    LightsManager.set_all(*rgb)
+                    LightsManager.write()
+                    import lvgl
+                    lv.timer_create(lambda t: _off(), LED_MS, None).set_repeat_count(1)
+                except Exception as e:
+                    print("MeshCore: led error:", repr(e))
+                    _off()
+            self._on_ui_thread(_on)
+        except Exception as e:
+            print("MeshCore: led notify unavailable:", repr(e))
+
+    # --- conversations (the Chats tab) --------------------------------------- #
+    @staticmethod
+    def _last_line(msgs, fallback_title):
+        """(last_ts, text, incoming) of the newest message, or (0, "", False)."""
+        if not msgs:
+            return (0, "", False)
+        m = msgs[-1]
+        who = m.get("sender") or ("me" if not m.get("incoming") else "?")
+        return (m.get("ts") or 0, "%s: %s" % (who, m.get("text", "")), bool(m.get("incoming")))
+
+    def get_conversations(self):
+        """Every channel and every contact with a chat, newest message first, for the Chats tab:
+        [{"key", "title", "kind", "unread", "last_ts", "last_text", "last_incoming"}].
+
+        A conversation without messages sorts after all the ones that have any, by name."""
+        out = []
+        for name in self._messages:
+            if self.get_channel(name) is None:
+                continue
+            ts, text, incoming = self._last_line(self._messages[name], name)
+            out.append({"key": name, "title": name, "kind": "channel",
+                        "unread": self.get_unread(name), "last_ts": ts, "last_text": text,
+                        "last_incoming": incoming})
+        for pub, c in self._contacts.items():
+            ts, text, incoming = self._last_line(self._dm_messages.get(pub, []), c.get("name"))
+            out.append({"key": pub, "title": c.get("name") or pub[:2], "kind": "dm",
+                        "unread": self.get_unread(pub), "last_ts": ts, "last_text": text,
+                        "last_incoming": incoming})
+        out.sort(key=lambda c: (-(c["last_ts"] or 0), c["title"]))
+        return out
+
+    def mark_all_read(self):
+        """Clear the unread count of every conversation."""
+        for key in list(self._unread):
+            self.clear_unread(key)
 
     def is_running(self):
         return self._running
@@ -514,8 +762,43 @@ class MeshCoreManager:
         except Exception:
             pass
         self._enqueue_tx(pkt.to_bytes())   # the worker flushes it in the next RX gap
+        self._last_advert_ms = self._now_ms()
         print("MeshCore: advert queued (id 0x%02x, name '%s')" % (pub[0], self.nickname()))
         return (True, None)
+
+    def _maybe_auto_advert(self):
+        """Flood an advert every auto_advert_h hours (off when 0), from the worker's idle time.
+
+        Ed25519 signing takes ~1.7s on the badge, so it runs in its own thread and the radio
+        keeps receiving meanwhile. The first one of a boot goes out a minute after the service
+        starts, so that a badge that is switched on advertises itself without a tap."""
+        hours = self.get_setting("auto_advert_h")
+        if (not hours or simulation_mode or self._advert_thread_running
+                or not self._radio_ready or not self.has_identity()):
+            return
+        now = self._now_ms()
+        if self._last_advert_ms is None:
+            self._last_advert_ms = now - hours * 3600000 + 60000
+        if self._ms_since(self._last_advert_ms) < hours * 3600000:
+            return
+        self._last_advert_ms = now
+        self._advert_thread_running = True
+        try:
+            import _thread
+            from mpos import TaskManager
+            _thread.stack_size(TaskManager.good_stack_size())
+            _thread.start_new_thread(self._auto_advert_thread, ())
+        except Exception as e:
+            self._advert_thread_running = False
+            print("MeshCore: could not start auto-advert thread:", repr(e))
+
+    def _auto_advert_thread(self):
+        try:
+            print("MeshCore: auto-advert ->", self.advertise())
+        except Exception as e:
+            print("MeshCore: auto-advert failed:", repr(e))
+        finally:
+            self._advert_thread_running = False
 
     # NOTE: advertising is manual only (the "Advertise now" button). There is no periodic
     # auto-advert -- the background worker stays focused on receiving. Sending an advert
@@ -582,11 +865,81 @@ class MeshCoreManager:
         except Exception as e:
             print("MeshCore: save channels error:", repr(e))
 
+    def _load_channel_histories(self):
+        for name in self._messages:
+            saved = self._store.load("ch-" + name, [])
+            self._messages[name] = [m for m in saved if isinstance(m, dict) and "text" in m] \
+                if isinstance(saved, list) else []
+
+    def _flush_channels(self):
+        """Write the channel histories that changed, at most every HIST_FLUSH_MS."""
+        if not self._dirty_channels:
+            return
+        now = self._now_ms()
+        if self._last_hist_flush_ms and self._ms_since(self._last_hist_flush_ms) < HIST_FLUSH_MS:
+            return
+        self._last_hist_flush_ms = now
+        pending = list(self._dirty_channels)
+        self._dirty_channels.clear()
+        for name in pending:
+            if name in self._messages:
+                self._store.save("ch-" + name, self._messages[name])
+
+    @staticmethod
+    def create_key():
+        """A fresh 128-bit channel key as base64, for a new private channel."""
+        try:
+            import binascii
+            import os
+            return binascii.b2a_base64(os.urandom(16)).decode().strip()
+        except Exception as e:
+            print("MeshCore: key generation failed:", repr(e))
+            return None
+
+    def create_private_channel(self, name):
+        """A private channel with a newly generated key: (ok, err). Share it with channel_uri()."""
+        key = self.create_key()
+        if not key:
+            return (False, "could not generate a key")
+        ok, err = self.add_channel(name, key)
+        return (ok, err)
+
+    def channel_uri(self, name):
+        """meshcore://channel/add?... for a channel, to show as a QR. None for a Public channel."""
+        ch = self.get_channel(name)
+        if ch is None:
+            return None
+        return channel_share_uri(ch.name, ch.secret[:16])
+
     def add_channel(self, name, psk_b64=""):
+        """Add a channel. Returns (ok, err).
+
+        What you get depends on what you type:
+          a name only            -> a public #channel (its key follows from the name)
+          a name + a key         -> a private channel. The key is base64 or 32 hex characters
+          a meshcore://channel/add link, in either field -> the channel the link names
+        """
         name = (name or "").strip()
         psk_b64 = (psk_b64 or "").strip()
+        for field in (psk_b64, name):          # the link may be pasted in either field
+            link_name, link_key, link_err = parse_channel_uri(field)
+            if link_err:
+                return (False, link_err)
+            if link_name is not None:
+                other = (name if field is psk_b64 else psk_b64).strip()
+                # a label typed next to the link is kept; an empty field takes the link's name
+                if not other:
+                    name = link_name
+                psk_b64 = link_key
+                break
         if not name:
             return (False, "empty name")
+        if name.startswith("#"):
+            psk_b64 = ""        # a '#' name is a public channel: the key follows from the name
+        elif psk_b64:
+            psk_b64, key_err = normalize_channel_key(psk_b64)
+            if key_err:
+                return (False, key_err)
         try:
             if psk_b64:
                 # explicit shared key -> private channel
@@ -600,7 +953,9 @@ class MeshCoreManager:
         if self.get_channel(ch.name) is not None:
             return (False, "channel '%s' already exists" % ch.name)
         self._channels.append(ch)
-        self._messages.setdefault(ch.name, [])
+        if ch.name not in self._messages:
+            saved = self._store.load("ch-" + ch.name, [])
+            self._messages[ch.name] = saved if isinstance(saved, list) else []
         self._save_channels()
         self._notify("channels", None)
         return (True, None)
@@ -613,6 +968,8 @@ class MeshCoreManager:
         self._channels = [c for c in self._channels if c.name != name]
         self._messages.pop(name, None)
         self._unread.pop(name, None)
+        self._dirty_channels.discard(name)
+        self._store.remove("ch-" + name)
         self._save_channels()
         self._notify("channels", None)
         return True
@@ -759,7 +1116,7 @@ class MeshCoreManager:
             # one (MicroPythonOS#229) renames every method. Returns it untouched on the
             # driver 0.17.x ships, so this costs nothing today.
             self._radio = meshcore_radio.adapt(LoRaManager.radioChip)
-            state = self._radio.begin(**MESHCORE_RADIO)
+            state = self._radio.begin(**self._radio_kwargs())
             print("MeshCoreManager: begin state=%s (attempt %d)" % (state, attempt))
             if state == 0:
                 break
@@ -839,6 +1196,7 @@ class MeshCoreManager:
             # the radio while we were still sleeping it.
             meshcore_radio.lock_release("meshcore")
         self._flush_dirty_history()   # persist any coalesced DM history before going idle
+        self._flush_channels()
         print("MeshCoreManager: stopped")
 
     # --- per-contact shared-secret precompute (keep ECDH off UI/RX threads) - #
@@ -952,8 +1310,13 @@ class MeshCoreManager:
         if time.ticks_diff(now, self._last_rx_check_ms) < 2000:
             return
         self._last_rx_check_ms = now
-        # Bring-up never completed / a previous re-init failed -> recovery is the only option.
+        # Bring-up never completed / a previous re-init failed -> recovery is the only option,
+        # unless a bring-up is running right now. Resetting and reconfiguring the chip from two
+        # threads at once is how every start (later than 5s after boot, when the rate limiter
+        # no longer holds) ended in a double CH32 reset.
         if not self._radio_ready:
+            if self._bringup_in_progress:
+                return
             self._attempt_reinit(now)
             return
         reinit = False
@@ -1000,6 +1363,8 @@ class MeshCoreManager:
         on.  Backing off turns an unrecoverable radio into a quiet one instead of a badge
         that black-screens itself."""
         import time
+        if self._bringup_in_progress:
+            return      # another thread is mid bring-up; the watchdog will look again
         if time.ticks_diff(now, self._last_reinit_ms) < self._reinit_backoff_ms:
             return
         self._last_reinit_ms = now
@@ -1007,10 +1372,13 @@ class MeshCoreManager:
         self._reinit_count += 1
         print("MeshCoreManager: radio re-init (recovering wedged radio, backoff=%dms)"
               % self._reinit_backoff_ms)
+        self._bringup_in_progress = True   # keeps restart()/the watchdog out while we reset
         try:
             self._bring_up_radio()   # sets _radio_ready True on success
         except Exception as e:
             print("MeshCoreManager: re-init failed:", repr(e))
+        finally:
+            self._bringup_in_progress = False
         # Grow unconditionally. _bring_up_radio reports success as soon as setBlockingCallback
         # returns -- deliberately, since it configures RX best-effort even on a bad begin() --
         # so its return value does not mean the radio is actually hearing anything. Only the
@@ -1076,9 +1444,12 @@ class MeshCoreManager:
                         print("MeshCoreManager: retry error:", repr(e))
                 if self._dirty_history:
                     self._flush_dirty_history()
+                self._flush_channels()
+                self._maybe_auto_advert()
                 time.sleep(0.02)   # portable (MicroPython + CPython)
         self._worker_running = False
         self._flush_dirty_history()   # persist anything pending as the worker exits
+        self._flush_channels()
 
     @staticmethod
     def _meta(rssi, snr):
@@ -1110,7 +1481,8 @@ class MeshCoreManager:
         if h is not None and not self._remember(h):
             self._note_echo(h)      # one of OUR packets, re-flooded by a repeater
             return
-        if pkt.path_hash_count():   # this copy travelled through at least one repeater
+        hops = pkt.path_hash_count()
+        if hops:   # this copy travelled through at least one repeater
             self._repeater_heard = True
 
         if pkt.payload_type == PAYLOAD_TYPE_ADVERT:
@@ -1166,20 +1538,25 @@ class MeshCoreManager:
         except ValueError as e:
             print("MeshCore: advert parse error:", e)
             return
+        hops = pkt.path_hash_count()
         # ignore our own advert (echoed back by a repeater)
         pub, _ = self.get_identity()
         if pub is not None and adv["pubkey"] == pub.hex():
             return
-        # The badge only chats with companions -- ignore repeaters/rooms/sensors entirely.
-        if adv.get("type") != ADV_TYPE_CHAT:
-            return
+        # Repeaters, room servers and sensors are kept too: the Discovered list shows the
+        # whole network around the badge. Only chat nodes can be chatted with (add_contact).
         self._seq += 1
         node = self._nodes.get(adv["pubkey"], {})
         new_node = not node
         node.update(adv)
         node["rssi"] = rssi
         node["snr"] = snr
+        node["hops"] = hops
         node["seq"] = self._seq
+        node["heard_ms"] = self._now_ms()
+        if not node.get("name"):
+            # an advert without a name is still a node; label it with its id and its type
+            node["name"] = "%s %s" % (adv.get("type_name", "node"), adv["id"])
         self._nodes[adv["pubkey"]] = node
         # cap learned companions (RAM): evict the least-recently-heard non-contact
         if new_node and len(self._nodes) > MAX_NODES:
@@ -1197,8 +1574,8 @@ class MeshCoreManager:
                     adv["pubkey"][:8], c.get("name"), new_name))
                 c["name"] = new_name
                 self._save_contacts()   # persist the new name
-        print("MeshCore companion: %s id=%s %s [UNVERIFIED]" % (
-            node.get("name") or "?", node.get("id"), meta))
+        print("MeshCore node: %s (%s) id=%s hops=%s %s [UNVERIFIED]" % (
+            node.get("name") or "?", adv.get("type_name"), node.get("id"), hops, meta))
         self._notify("node", node)
 
     def _evict_oldest_node(self):
@@ -1234,6 +1611,7 @@ class MeshCoreManager:
         self._bump_unread(decoded["channel"])
         self._notify("message", (decoded["channel"], msg))
         self._post_notification(decoded["channel"], msg)
+        self._flash_leds("channel")
         return True
 
     # --- unread counters (channel name / contact pubkey_hex) ---------------- #
@@ -1308,6 +1686,7 @@ class MeshCoreManager:
             self._bump_unread(pub_hex)
             self._notify("dm", (pub_hex, msg))
             self._post_dm_notification(pub_hex, name, msg)
+            self._flash_leds("dm")
         try:
             self._send_ack(got, pkt)
         except Exception as e:
@@ -1433,6 +1812,10 @@ class MeshCoreManager:
         contact["path"] = path
         contact["path_raw"] = dec.get("path_len_raw", len(path))
         hops = dec.get("path_len_raw", 0) & 63
+        if not path:
+            print("MeshCore: %s is in direct range (0 hops) -- DMs stay flooded, they are "
+                  "already one hop" % (contact.get("name") or pub_hex[:2]))
+            return
         print("MeshCore: learned route to %s (%d hop%s) -- sending direct from now on"
               % (contact.get("name") or pub_hex[:2], hops, "" if hops == 1 else "s"))
         self._save_contacts()
@@ -1478,7 +1861,7 @@ class MeshCoreManager:
     def _retry_tick(self):
         """Resend anything that wasn't acked (DM) or relayed (channel) within RETRY_AFTER_MS."""
         for rec in list(self._retries):
-            if self._ms_since(rec.get("sent_ms")) < RETRY_AFTER_MS:
+            if self._ms_since(rec.get("sent_ms")) < self._retry_after_ms():
                 continue
             msg = rec["msg"]
             if rec["kind"] == "ch":
@@ -1498,18 +1881,22 @@ class MeshCoreManager:
                       % (rec["channel"], rec["attempt"] + 1))
                 self._notify("message", (rec["channel"], msg))
             else:
-                if rec.get("direct"):
-                    # It went out on the learned route and was not acked, so that route is
-                    # stale (a repeater moved/died). Forget it: the resend floods and the
-                    # contact will teach us the new route with its next PATH return.
-                    self._reset_path(rec["pubkey"])
-                if rec["attempt"] + 1 >= DM_MAX_SENDS:
+                action, reset_path = plan_retry(rec, self._dm_attempts())
+                if action == "give_up":
                     self._give_up(rec)
                     continue
-                rec["attempt"] += 1
+                if reset_path:
+                    # The last direct attempt was not acked: the route went stale (a repeater
+                    # moved or died). Forget it, and start a second round that floods; the
+                    # contact teaches us the new route with its next PATH return.
+                    self._reset_path(rec["pubkey"])
+                    rec["attempt"] = 0
+                else:
+                    rec["attempt"] += 1
                 msg["attempt"] = rec["attempt"]
                 self._tx_dm(rec)
-                print("MeshCore: no ack, resending DM (attempt %d)" % (rec["attempt"] + 1))
+                print("MeshCore: no ack, resending DM (attempt %d, %s)"
+                      % (rec["attempt"] + 1, "direct" if rec.get("direct") else "flood"))
                 self._notify("dm", (rec["pubkey"], msg))
 
     def _give_up(self, rec):
@@ -1559,10 +1946,11 @@ class MeshCoreManager:
         return True
 
     def send_dm(self, pubkey_hex, text):
-        """Encrypt + flood a direct text message to a contact. Returns (ok, err)."""
+        """Encrypt + send a direct text message to a contact. Returns (ok, err)."""
         text = (text or "").strip()
-        if not text:
-            return (False, "empty message")
+        err = check_text(text)
+        if err:
+            return (False, err)
         pub, prv = self.get_identity()
         if pub is None:
             return (False, "no identity -- generate one first")
@@ -1622,7 +2010,8 @@ class MeshCoreManager:
     def _add_dm(self, pubkey_hex, msg):
         lst = self._dm_messages.setdefault(pubkey_hex, [])
         lst.append(msg)
-        if len(lst) > MAX_MESSAGES:
+        limit = self._max_messages()
+        while len(lst) > limit:
             del lst[0]
         self._save_history(pubkey_hex)   # persist per-contact chat history
 
@@ -1631,9 +2020,23 @@ class MeshCoreManager:
 
     # --- contacts (persisted) ---------------------------------------------- #
     def get_contacts(self):
-        """The saved contact list -- the ONLY nodes we can chat with."""
+        """The saved contact list -- the ONLY nodes we can chat with. Favorites first."""
         return sorted(self._contacts.values(),
-                      key=lambda c: (c.get("seq", 0), c.get("name") or ""), reverse=True)
+                      key=lambda c: (1 if c.get("fav") else 0, c.get("seq", 0),
+                                     c.get("name") or ""), reverse=True)
+
+    def is_favorite(self, pubkey_hex):
+        return bool((self._contacts.get(pubkey_hex) or {}).get("fav"))
+
+    def set_favorite(self, pubkey_hex, on=True):
+        """(Un)mark a contact as a favorite: it sorts first and is never cleaned up (F-CT-2)."""
+        c = self._contacts.get(pubkey_hex)
+        if c is None:
+            return False
+        c["fav"] = bool(on)
+        self._save_contacts()
+        self._notify("contacts", pubkey_hex)
+        return True
 
     def get_contact(self, pubkey_hex):
         return self._contacts.get(pubkey_hex)
@@ -1642,9 +2045,20 @@ class MeshCoreManager:
         return pubkey_hex in self._contacts
 
     def get_learned_companions(self):
-        """Companions heard via advert this session (RAM only). Add one -> it becomes a
-        persisted contact you can chat with."""
+        """Nodes heard via advert this session (RAM only), most recently heard first. Add a
+        chat node -> it becomes a persisted contact you can chat with."""
+        return self.get_discovered()
+
+    def get_discovered(self):
         return sorted(self._nodes.values(), key=lambda n: n.get("seq", 0), reverse=True)
+
+    @staticmethod
+    def since_heard(node):
+        """Seconds since a discovered node was last heard, or None."""
+        t = (node or {}).get("heard_ms")
+        if t is None:
+            return None
+        return max(0, MeshCoreManager._now_ms() - t) // 1000
 
     def add_contact(self, pubkey_hex, name=None, node_type=ADV_TYPE_CHAT):
         """Add a learned companion (or explicit pubkey) to the saved contact list."""
@@ -1653,6 +2067,8 @@ class MeshCoreManager:
         if pubkey_hex in self._contacts:
             return (True, None)  # already a contact
         node = self._nodes.get(pubkey_hex, {})
+        if not node_type or node_type == ADV_TYPE_CHAT:
+            node_type = node.get("type", ADV_TYPE_CHAT)   # the type it advertised, if any
         if not name:
             name = node.get("name") or pubkey_hex[0:2]
         self._contacts[pubkey_hex] = {
@@ -1660,7 +2076,7 @@ class MeshCoreManager:
             "id": pubkey_hex[0:2],
             "name": name,
             "type": node_type,
-            "type_name": "chat",
+            "type_name": ADV_TYPE_NAMES.get(node_type, "chat"),
             "secret": None,
             "rssi": node.get("rssi"),
             "seq": node.get("seq", 0),
@@ -1671,12 +2087,27 @@ class MeshCoreManager:
         self._notify("contacts", None)
         return (True, None)
 
+    def _forget_dm(self, pubkey_hex):
+        """Stop everything still in flight for a contact: its unacked sends and the acks
+        they are waiting for. Without this a removed contact's DM kept being resent (and
+        came out as an undecodable TXT_MSG) until it ran out of attempts."""
+        for rec in list(self._retries):
+            if rec["kind"] == "dm" and rec["pubkey"] == pubkey_hex:
+                self._retries.remove(rec)
+        for ack_hex in [a for a, (p, _) in self._pending_acks.items() if p == pubkey_hex]:
+            self._pending_acks.pop(ack_hex, None)
+            try:
+                self._pending_order.remove(ack_hex)
+            except ValueError:
+                pass
+
     def remove_contact(self, pubkey_hex):
         if pubkey_hex not in self._contacts:
             return False
         del self._contacts[pubkey_hex]
         self._dm_messages.pop(pubkey_hex, None)
         self._unread.pop(pubkey_hex, None)
+        self._forget_dm(pubkey_hex)    # a DM still waiting for its ack must not be resent
         self._save_contacts()
         self._delete_history(pubkey_hex)   # drop the stored chat history too
         self._notify("contacts", None)
@@ -1699,7 +2130,8 @@ class MeshCoreManager:
                     "id": pub_hex[0:2],
                     "name": entry.get("name") or pub_hex[0:2],
                     "type": entry.get("type", ADV_TYPE_CHAT),
-                    "type_name": "chat",
+                    "type_name": ADV_TYPE_NAMES.get(entry.get("type", ADV_TYPE_CHAT), "chat"),
+                    "fav": bool(entry.get("fav", False)),
                     "secret": None,
                     "rssi": None,
                     "seq": 0,
@@ -1716,6 +2148,8 @@ class MeshCoreManager:
             data = {}
             for h, c in self._contacts.items():
                 entry = {"name": c["name"], "type": c.get("type", ADV_TYPE_CHAT)}
+                if c.get("fav"):
+                    entry["fav"] = True
                 path = c.get("path")
                 if path:                                  # the learned direct route
                     entry["path"] = path.hex()
@@ -1820,7 +2254,7 @@ class MeshCoreManager:
                 text = text[:77] + "..."
             NotificationManager.notify(Notification(
                 notification_id="meshcore:%s" % channel_name,
-                title="# %s" % channel_name,
+                title=channel_name if channel_name.startswith("#") else "# " + channel_name,
                 text=text,
                 intent=intent,
                 app_fullname=MESHCORE_APP,
@@ -1837,14 +2271,17 @@ class MeshCoreManager:
     def _add_message(self, channel_name, msg):
         lst = self._messages.setdefault(channel_name, [])
         lst.append(msg)
-        if len(lst) > MAX_MESSAGES:
+        limit = self._max_messages()
+        while len(lst) > limit:
             del lst[0]
+        self._dirty_channels.add(channel_name)
 
     # --- send --------------------------------------------------------------- #
     def send_group_text(self, channel_name, text):
         ch = self.get_channel(channel_name)
-        if ch is None or not text:
+        if ch is None or check_text(text):
             return False
+        text = text.strip()
         try:
             import time
             ts = int(time.time())
@@ -1880,22 +2317,11 @@ class MeshCoreManager:
         rec["sent_ms"] = self._now_ms()
 
     def _time_on_air_ms(self, payload_len):
-        """LoRa time-on-air (ms) for our fixed PHY: SF8, BW 62.5 kHz, CR 4/8, 16-symbol
-        preamble, explicit header, CRC on.  Used to blind-wait a TX to completion without
-        touching SPI (see _transmit)."""
-        sf = 8
-        bw = 62500.0
-        cr = 4          # coding rate 4/(4+cr) -> 4/8
-        n_pre = 16
-        crc = 1
-        ih = 0          # explicit header
-        de = 0          # low-data-rate optimise off (T_sym < 16 ms)
-        t_sym = (1 << sf) / bw
-        t_pre = (n_pre + 4.25) * t_sym
-        num = 8 * payload_len - 4 * sf + 28 + 16 * crc - 20 * ih
-        den = 4 * (sf - 2 * de)
-        n_payload = 8 + max(((num + den - 1) // den) * (cr + 4), 0)  # ceil(num/den)*(cr+4)
-        return int((t_pre + n_payload * t_sym) * 1000)
+        """LoRa time-on-air (ms) for the radio parameters in use (preset or custom): used to
+        blind-wait a TX to completion without touching SPI (see _transmit)."""
+        r = self._settings.radio()
+        return meshcore_presets.time_on_air_ms(payload_len, r["sf"], r["bw"], r["cr"],
+                                               preamble=16, crc=True)
 
     def _transmit(self, raw):
         if simulation_mode:
