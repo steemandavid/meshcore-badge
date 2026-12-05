@@ -1,0 +1,117 @@
+"""What time is it on a badge that has no clock of its own?
+
+A badge without WiFi starts at 2000-01-01 and counts from there, so time.time() is only an
+uptime. Message times, date lines, retention and quiet hours all need the real time. Nodes that
+do have it (repeaters with GPS or NTP, phones) put a real timestamp in every advert; from two
+independent adverts that agree, the offset between uptime and real time follows.
+
+Nothing here touches hardware, so it is tested on the desktop.
+"""
+
+# Everything before 2023-11-14 is "not a real time": an unset clock, a packet from one, or a
+# damaged packet. (The uptime of a badge would take 54 years to reach it.)
+MIN_REAL_EPOCH = 1699920000
+MAX_SKEW_S = 5             # two adverts count as agreeing when their offsets are this close
+AGREE_NEEDED = 2
+MAX_OFFSET_AGE_S = 3 * 24 * 3600    # an offset is trusted for this long without a new advert
+
+
+def is_real(epoch):
+    """True when a timestamp is a wall-clock time and not an uptime or garbage."""
+    try:
+        return epoch is not None and epoch >= MIN_REAL_EPOCH
+    except TypeError:
+        return False
+
+
+def format_time(epoch, with_seconds=False):
+    """"05:04" or "" when the time is not real. Uses the OS's localtime (its time zone)."""
+    if not is_real(epoch):
+        return ""
+    import time
+    t = time.localtime(epoch)
+    if with_seconds:
+        return "%02d:%02d:%02d" % (t[3], t[4], t[5])
+    return "%02d:%02d" % (t[3], t[4])
+
+
+def day_number(epoch):
+    """The local day of a real timestamp, or None."""
+    if not is_real(epoch):
+        return None
+    import time
+    t = time.localtime(epoch)
+    return t[0] * 10000 + t[1] * 100 + t[2]
+
+
+def format_day(epoch, today=None):
+    """"Today", "Yesterday" or a date, for the date lines between messages."""
+    if not is_real(epoch):
+        return ""
+    import time
+    t = time.localtime(epoch)
+    if today is None:
+        today = time.time()
+    d = time.localtime(today)
+    if (t[0], t[1], t[2]) == (d[0], d[1], d[2]):
+        return "Today"
+    if (t[0], t[1], t[2]) == (d[0], d[1], d[2] - 1) or _days_between(t, d) == 1:
+        return "Yesterday"
+    return "%d-%02d-%02d" % (t[0], t[1], t[2])
+
+
+def _days_between(a, b):
+    """Whole local days from tuple a to tuple b (b later than a)."""
+    import time
+    try:
+        return (time.mktime(b[:3] + (12, 0, 0, 0, 0, -1)) - time.mktime(a[:3] + (12, 0, 0, 0, 0, -1))) // 86400
+    except Exception:
+        return 999
+
+
+class Clock:
+    """The real time, once it is known from adverts (or once the OS has synced the clock).
+
+    wall is what time.time() returns on the badge; uptime_s is time.ticks_ms() / 1000.
+    """
+
+    def __init__(self):
+        self.offset_s = None        # real time = uptime_s + offset_s
+        self.offset_uptime = None   # the uptime at which the offset was (last) confirmed
+        self._samples = []          # offsets seen once, waiting for a second one that agrees
+
+    def observe(self, advert_ts, uptime_s, wall):
+        """Feed in an advert's timestamp. Returns True when the real time became known just now."""
+        if is_real(wall):
+            return False                    # the OS knows the time; nothing to learn
+        if not is_real(advert_ts) or uptime_s is None:
+            return False
+        offset = advert_ts - uptime_s
+        if self.offset_s is not None and abs(offset - self.offset_s) <= MAX_SKEW_S:
+            self.offset_s, self.offset_uptime = offset, uptime_s     # refreshed
+            return False
+        for i, other in enumerate(self._samples):
+            if abs(offset - other) <= MAX_SKEW_S:
+                del self._samples[i:]
+                self.offset_s, self.offset_uptime = offset, uptime_s
+                self._samples = []
+                return True
+        self._samples.append(offset)
+        del self._samples[:-8]
+        return False
+
+    def now(self, wall, uptime_s):
+        """The real time as an epoch, or None when it is not known (well enough)."""
+        if is_real(wall):
+            return wall
+        if self.offset_s is None or uptime_s is None:
+            return None
+        if self.offset_uptime is not None and uptime_s < self.offset_uptime - 2:
+            # The uptime went backwards: the badge was rebooted, and uptime + offset is no
+            # longer the time. An offset is only good for the boot it was learned in.
+            self.offset_s = self.offset_uptime = None
+            self._samples = []
+            return None
+        if uptime_s - self.offset_uptime > MAX_OFFSET_AGE_S:
+            return None                     # not confirmed for three days: do not trust it
+        return int(uptime_s + self.offset_s)

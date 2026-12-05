@@ -43,6 +43,7 @@ import meshcore_version  # noqa: F401
 import meshcore_settings  # noqa: F401
 import meshcore_presets   # noqa: F401
 import meshcore_store     # noqa: F401
+import meshcore_clock    # noqa: F401
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
 # meshcore_presets). This is the default: EU/UK (Narrow), the MeshCore configuration used in
@@ -260,7 +261,10 @@ class MeshCoreManager:
         self._load_contacts()
         self._settings = meshcore_settings.Settings(self._prefs())
         self._store = meshcore_store.Store(self._history_dir())
+        self._clock = meshcore_clock.Clock()   # the real time, learned from adverts
+        self._next_retention_ms = None         # when apply_retention() last ran (ticks)
         self._load_channel_histories()
+        self.apply_retention()
 
     # --- settings ------------------------------------------------------------ #
     @staticmethod
@@ -414,7 +418,10 @@ class MeshCoreManager:
             out.append({"key": pub, "title": c.get("name") or pub[:2], "kind": "dm",
                         "unread": self.get_unread(pub), "last_ts": ts, "last_text": text,
                         "last_incoming": incoming})
-        out.sort(key=lambda c: (-(c["last_ts"] or 0), c["title"]))
+        if self.get_setting("chats_sort") == "name":
+            out.sort(key=lambda c: c["title"].lower())
+        else:
+            out.sort(key=lambda c: (-(c["last_ts"] or 0), c["title"]))
         return out
 
     def mark_all_read(self):
@@ -760,8 +767,11 @@ class MeshCoreManager:
         if pub is None:
             return (False, "no identity -- generate one first")
         try:
-            ts = int(time.time())
-            app_data = build_advert_appdata(ADV_TYPE_CHAT, self.nickname())
+            ts = self.now_s() or int(time.time())
+            pos = self.position()
+            app_data = build_advert_appdata(ADV_TYPE_CHAT, self.nickname(),
+                                            lat=pos[0] if pos else None,
+                                            lon=pos[1] if pos else None)
             message = advert_signed_message(pub, ts, app_data)
             signature = meshcore_crypto.sign(prv, message)     # ~2s, radio still receiving
             payload = assemble_advert_payload(pub, ts, signature, app_data)
@@ -1483,6 +1493,7 @@ class MeshCoreManager:
                     self._flush_dirty_history()
                 self._flush_channels()
                 self._maybe_auto_advert()
+                self._maybe_apply_retention()
                 time.sleep(0.02)   # portable (MicroPython + CPython)
         self._worker_running = False
         self._flush_dirty_history()   # persist anything pending as the worker exits
@@ -1606,10 +1617,23 @@ class MeshCoreManager:
             self._evict_oldest_node()
         # if this companion is already a contact, refresh its live signal / last-heard
         # (contact *details* are persisted separately; live radio info stays in RAM).
+        limit = self.get_setting("auto_add_hops")
+        if (limit and adv["type"] == ADV_TYPE_CHAT and hops <= limit
+                and adv["pubkey"] not in self._contacts):
+            ok, err = self.add_contact(adv["pubkey"], adv.get("name"))
+            print("MeshCore: %s is added as a contact automatically (%d hops): %s"
+                  % (adv.get("name") or adv["id"], hops, "ok" if ok else err))
+        self._learn_clock(adv.get("timestamp"))
         c = self._contacts.get(adv["pubkey"])
         if c is not None:
             c["rssi"] = rssi
+            c["snr"] = snr
             c["seq"] = self._seq
+            c["hops"] = hops
+            c["heard_ms"] = self._now_ms()
+            c["lat"] = adv.get("lat")
+            c["lon"] = adv.get("lon")
+            c["advert_ts"] = adv.get("timestamp")
             # a contact's name tracks its advertised name (same pubkey) -> auto-rename on change
             new_name = adv.get("name")
             if new_name and new_name != c.get("name"):
@@ -1638,11 +1662,16 @@ class MeshCoreManager:
             decoded = None
         if not decoded:
             return False
+        if self.is_blocked(decoded["sender"] or ""):
+            print("MeshCore [%s] %s: (blocked sender)" % (decoded["channel"], decoded["sender"]))
+            return True
         msg = {
             "ts": decoded["timestamp"],
             "sender": decoded["sender"] or "?",
             "text": decoded["text"],
             "rssi": rssi,
+            "snr": pkt.snr,
+            "hops": pkt.path_hash_count(),
             "incoming": True,
         }
         if self._dup_message(("ch", decoded["channel"], msg["sender"], msg["text"]),
@@ -1651,10 +1680,13 @@ class MeshCoreManager:
             return True
         print("MeshCore [%s] %s: %s  (%s)" % (decoded["channel"], msg["sender"], msg["text"], meta))
         self._add_message(decoded["channel"], msg)
-        self._bump_unread(decoded["channel"])
+        muted = self.is_muted(decoded["channel"])
+        if not muted:
+            self._bump_unread(decoded["channel"])
         self._notify("message", (decoded["channel"], msg))
-        self._post_notification(decoded["channel"], msg)
-        self._flash_leds("channel")
+        if not muted:            # a muted channel keeps its messages, but stays quiet
+            self._post_notification(decoded["channel"], msg)
+            self._flash_leds("channel")
         return True
 
     # --- unread counters (channel name / contact pubkey_hex) ---------------- #
@@ -1717,7 +1749,7 @@ class MeshCoreManager:
         contact = self._contacts.get(pub_hex, {})
         name = contact.get("name") or ("%02x" % got["src_hash"])
         msg = {"ts": got["timestamp"], "sender": name, "text": got["text"],
-               "rssi": rssi, "incoming": True}
+               "rssi": rssi, "snr": pkt.snr, "hops": pkt.path_hash_count(), "incoming": True}
         # A resend must still be ACKED -- they are resending precisely because our ack was
         # lost -- but it must not show up in the chat a second time.
         dup = self._dup_message(("dm", pub_hex, got["text"]), msg["ts"])
@@ -2006,7 +2038,7 @@ class MeshCoreManager:
         try:
             import binascii
             import time
-            ts = int(time.time())
+            ts = self.now_s() or int(time.time())
             dst_hash = binascii.unhexlify(pubkey_hex.encode())[0]
         except Exception as e:
             print("MeshCore: dm encode error:", repr(e))
@@ -2248,7 +2280,7 @@ class MeshCoreManager:
         except Exception:
             return
         try:
-            if get_foreground_app() == MESHCORE_APP:
+            if get_foreground_app() == MESHCORE_APP or self.in_quiet_hours():
                 return
             intent = None
             try:
@@ -2280,8 +2312,8 @@ class MeshCoreManager:
             print("MeshCore: notifications unavailable:", repr(e))
             return
         try:
-            if get_foreground_app() == MESHCORE_APP:
-                return  # user is already in the app; the chat view updates live
+            if get_foreground_app() == MESHCORE_APP or self.in_quiet_hours():
+                return  # user is already in the app (or it is quiet hours: no buzzer)
             # Best-effort tap-to-open the channel; falls back to no intent if the UI
             # module isn't importable yet (e.g. app never opened this session).
             intent = None
@@ -2327,7 +2359,7 @@ class MeshCoreManager:
         text = text.strip()
         try:
             import time
-            ts = int(time.time())
+            ts = self.now_s() or int(time.time())
         except Exception:
             ts = 0
         # reflect our own message locally right away (the actual TX happens shortly)
@@ -2413,6 +2445,309 @@ class MeshCoreManager:
             self._radio_lock.release()
         return ok
 
+    # --- time, when the badge has no clock of its own ----------------------- #
+    @staticmethod
+    def _uptime_s():
+        return MeshCoreManager._now_ms() // 1000
+
+    def now_s(self):
+        """The real time as an epoch, or None when the badge does not know it (no WiFi, and no
+        adverts heard yet from a node that does)."""
+        return self._clock.now(self._wall_s(), self._uptime_s())
+
+    @staticmethod
+    def _wall_s():
+        """What time.time() says: the real time once the OS synced it, else an uptime."""
+        import time
+        return int(time.time())
+
+    def _learn_clock(self, advert_ts):
+        try:
+            if self._clock.observe(advert_ts, self._uptime_s(), self._wall_s()):
+                print("MeshCore: the time is now known from adverts")
+                self._notify("clock", None)
+        except Exception as e:
+            print("MeshCore: clock error:", repr(e))
+
+    def in_quiet_hours(self):
+        """True between quiet_start and quiet_end (the setting; equal = off). Needs the time."""
+        import time
+        try:
+            now = self.now_s()
+            if now is None:
+                return False
+            return meshcore_settings.in_quiet_hours(self.get_setting("quiet_start"),
+                                                    self.get_setting("quiet_end"),
+                                                    time.localtime(now)[3])
+        except Exception:
+            return False
+
+    # --- channels: options, mute, rename, retention -------------------------- #
+    def get_channel_opt(self, name, key, default=None):
+        try:
+            return ((self._prefs().get_dict("channel_opts", {}) or {}).get(name) or {}).get(key, default)
+        except Exception:
+            return default
+
+    def set_channel_opt(self, name, key, value):
+        """A per-channel option in the preferences: muted, retention_d. Returns (ok, err)."""
+        try:
+            p = self._prefs()
+            opts = dict(p.get_dict("channel_opts", {}) or {})
+            entry = dict(opts.get(name) or {})
+            entry[key] = value
+            opts[name] = entry
+            ed = p.edit()
+            ed.put_dict("channel_opts", opts)
+            ed.commit()
+        except Exception as e:
+            print("MeshCore: channel option error:", repr(e))
+            return (False, str(e))
+        self._notify("channels", name)
+        return (True, None)
+
+    def is_muted(self, name):
+        return bool(self.get_channel_opt(name, "muted", False))
+
+    def set_muted(self, name, on):
+        return self.set_channel_opt(name, "muted", bool(on))
+
+    def retention_days(self, name=None):
+        """Days a channel's messages are kept (its own value, else the global one). 0 = always."""
+        return self.get_channel_opt(name, "retention_d", None) or self.get_setting("retention_d")
+
+    def rename_channel(self, old, new):
+        """Rename a private channel (its name is only a label). Returns (ok, err)."""
+        new = (new or "").strip()
+        ch = self.get_channel(old)
+        if ch is None or ch.kind != "private":
+            return (False, "only a private channel can be renamed: a #channel's name is its key")
+        if not new or new.startswith("#") or len(new) > 23:
+            return (False, "a name of 1 to 23 characters, without #")
+        if self.get_channel(new) is not None or self.get_channel("#" + new) is not None:
+            return (False, "there already is a channel called '%s'" % new)
+        ch.name = new
+        if old in self._messages:
+            self._messages[new] = self._messages.pop(old)
+        if self.get_unread(old):
+            self._unread[new] = self._unread.pop(old)
+        if old in self._dirty_channels:
+            self._dirty_channels.discard(old)
+            self._dirty_channels.add(new)
+        self._store.save("ch-" + new, self._messages.get(new, []))
+        self._store.remove("ch-" + old)
+        try:
+            p = self._prefs()
+            opts = dict(p.get_dict("channel_opts", {}) or {})
+            if old in opts:
+                opts[new] = opts.pop(old)
+                ed = p.edit()
+                ed.put_dict("channel_opts", opts)
+                ed.commit()
+        except Exception as e:
+            print("MeshCore: channel option move error:", repr(e))
+        self._save_channels()
+        self._notify("channels", None)
+        return (True, None)
+
+    def apply_retention(self, now_s=None):
+        """Drop messages older than the retention. A message's age only counts when both it and
+        now have a real time (see now_s): with an unset clock every timestamp would look
+        ancient, and the first start after a reboot would empty every chat."""
+        now_s = now_s if now_s is not None else self.now_s()
+        if now_s is None:
+            return 0
+        dropped = 0
+        for name in list(self._messages):
+            days = self.retention_days(name)
+            if not days:
+                continue
+            msgs = self._messages[name]
+            keep = [m for m in msgs if not meshcore_clock.is_real(m.get("ts"))
+                    or m["ts"] >= now_s - days * 86400]
+            if len(keep) != len(msgs):
+                self._messages[name] = keep
+                dropped += len(msgs) - len(keep)
+                self._dirty_channels.add(name)
+        days = self.get_setting("retention_d")
+        if days:
+            for pub in list(self._dm_messages):
+                msgs = self._dm_messages[pub]
+                keep = [m for m in msgs if not meshcore_clock.is_real(m.get("ts"))
+                        or m["ts"] >= now_s - days * 86400]
+                if len(keep) != len(msgs):
+                    self._dm_messages[pub] = keep
+                    dropped += len(msgs) - len(keep)
+                    self._dirty_history.add(pub)
+        if dropped:
+            self._last_hist_flush_ms = 0      # write the shortened histories now
+            print("MeshCore: retention removed %d messages" % dropped)
+            self._notify("message", None)
+        return dropped
+
+    def _maybe_apply_retention(self):
+        now = self._now_ms()
+        if self._next_retention_ms is None:
+            self._next_retention_ms = now + 6 * 3600 * 1000   # (re)try in 6 h: the clock may come
+            return
+        if self._ms_since(self._next_retention_ms) >= 0:
+            self._next_retention_ms = now + 6 * 3600 * 1000
+            try:
+                self.apply_retention()
+            except Exception as e:
+                print("MeshCore: retention error:", repr(e))
+
+    # --- blocked senders ----------------------------------------------------- #
+    def is_blocked(self, sender):
+        return bool(sender) and sender in (self.get_setting("blocked_senders") or [])
+
+    def set_blocked(self, sender, on):
+        """(Un)block a sender name on channels. Returns (ok, err)."""
+        names = list(self.get_setting("blocked_senders") or [])
+        sender = (sender or "").strip()
+        if on and sender and sender not in names:
+            names.append(sender)
+        if not on and sender in names:
+            names.remove(sender)
+        return self.set_setting("blocked_senders", names)
+
+    # --- a sent DM: send it again, or give up on it -------------------------- #
+    def pending_dm(self, msg):
+        """The retry record of one of our own DM messages, or None (acked, failed or given up)."""
+        for rec in self._retries:
+            if rec["kind"] == "dm" and rec["msg"] is msg:
+                return rec
+        return None
+
+    def give_up_dm(self, pubkey_hex, msg):
+        """Stop waiting for the ack of one of our DMs (F-DM-3)."""
+        rec = self.pending_dm(msg)
+        if rec is None:
+            return False
+        self._give_up(rec)
+        return True
+
+    def resend_dm(self, pubkey_hex, text):
+        """Send a text again as a new message. Returns (ok, err)."""
+        return self.send_dm(pubkey_hex, text)
+
+    def reset_path(self, pubkey_hex):
+        """Forget the learned route to a contact: the next DM floods, and the contact teaches
+        the route again with its PATH-return."""
+        self._reset_path(pubkey_hex)
+        self._notify("contacts", pubkey_hex)
+
+    # --- this node's position ------------------------------------------------ #
+    def position(self):
+        """(lat, lon) as floats from the settings, or None when not set."""
+        try:
+            lat = float(self.get_setting("lat") or "")
+            lon = float(self.get_setting("lon") or "")
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                return (lat, lon)
+        except ValueError:
+            pass
+        return None
+
+    # --- export / import ----------------------------------------------------- #
+    def export_config(self, path):
+        """Write contacts, channels and settings (not the identity's keys) to a JSON file.
+        Returns (ok, info)."""
+        try:
+            import json
+            data = {
+                "app": MESHCORE_APP, "kind": "meshcore-badge-config", "version": 1,
+                "nickname": self.nickname(),
+                "identity_pub": self.get_identity()[0].hex() if self.has_identity() else None,
+                "contacts": [{"name": c.get("name"), "pubkey": c.get("pubkey"),
+                              "type": c.get("type"), "fav": bool(c.get("fav")),
+                              "path": c.get("path").hex() if c.get("path") else None,
+                              "path_raw": c.get("path_raw") or 0}
+                             for c in self._contacts.values()],
+                "channels": [{"name": c.name, "psk": c.psk_b64} for c in self._channels
+                             if c.name != PUBLIC_CHANNEL.name],
+                "channel_opts": self._prefs().get_dict("channel_opts", {}) or {},
+                "settings": {name: self.get_setting(name) for name in meshcore_settings.DEFAULTS},
+            }
+            meshcore_store.atomic_write(path, json.dumps(data))
+            print("MeshCore: config exported to", path)
+            return (True, path)
+        except Exception as e:
+            print("MeshCore: export error:", repr(e))
+            return (False, str(e))
+
+    def import_config(self, path):
+        """Read a file written by export_config(): adds what is not there yet, replaces the
+        settings. Returns (ok, summary)."""
+        try:
+            import json
+            with open(path, "r") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or "contacts" not in data or "channels" not in data:
+                return (False, "not a config file of this app")
+            added = changed = skipped = 0
+            for c in data.get("contacts") or []:
+                pub = c.get("pubkey")
+                if pub and len(pub) == 64 and pub not in self._contacts:
+                    ok, err = self.add_contact(pub, c.get("name"), c.get("type") or ADV_TYPE_CHAT)
+                    if ok:
+                        self.set_favorite(pub, bool(c.get("fav")))
+                        path_hex = c.get("path")
+                        if path_hex:
+                            try:
+                                self._contacts[pub]["path"] = bytes.fromhex(path_hex)
+                                self._contacts[pub]["path_raw"] = c.get("path_raw") or len(path_hex) // 2
+                            except ValueError:
+                                pass
+                        self._save_contacts()
+                        added += 1
+                    else:
+                        skipped += 1
+            for ch in data.get("channels") or []:
+                if ch.get("name") and self.get_channel(ch["name"]) is None:
+                    if self.add_channel(ch["name"], ch.get("psk") or "")[0]:
+                        added += 1
+                    else:
+                        skipped += 1
+            for name, value in (data.get("channel_opts") or {}).items():
+                for key, v in (value or {}).items():
+                    self.set_channel_opt(name, key, v)
+            for name, value in (data.get("settings") or {}).items():
+                if name in meshcore_settings.DEFAULTS and self.set_setting(name, value)[0]:
+                    changed += 1
+            print("MeshCore: config imported from %s: %d added, %d settings, %d skipped"
+                  % (path, added, changed, skipped))
+            return (True, "%d added, %d settings" % (added, changed))
+        except Exception as e:
+            print("MeshCore: import error:", repr(e))
+            return (False, str(e))
+
+    def import_identity_from_sd(self, path="/sdcard/meshcore_identity.json"):
+        """Take the identity (name + keypair) from a backup file. Everything that knows this
+        badge by its key will see a different node afterwards. Returns (ok, info)."""
+        try:
+            import binascii
+            import json
+            from mpos import SharedPreferences
+            with open(path, "r") as f:
+                data = json.load(f)
+            pub = binascii.unhexlify(data["public_key"].encode())
+            prv = binascii.unhexlify(data["private_key"].encode())
+            if len(pub) != 32 or len(prv) != 64:
+                return (False, "not an identity backup file")
+            ed = SharedPreferences(NICKNAME_PREFS).edit()
+            ed.put_string("identity_pub", pub.hex())
+            ed.put_string("identity_prv", prv.hex())
+            if data.get("name"):
+                ed.put_string("nickname", data["name"])
+            ed.commit()
+            print("MeshCore: identity imported, node id 0x%02x" % pub[0])
+            self._notify("identity", pub)
+            return (True, "node %02x, %s" % (pub[0], data.get("name") or ""))
+        except Exception as e:
+            print("MeshCore: identity import error:", repr(e))
+            return (False, str(e))
+
     # --- accessors (UI) ----------------------------------------------------- #
     def get_nodes(self):
         # most-recently-heard first
@@ -2425,7 +2760,10 @@ class MeshCoreManager:
         return list(self._channels)
 
     def get_channel_names(self):
-        return [c.name for c in self._channels]
+        names = [c.name for c in self._channels]
+        if self.get_setting("channel_sort") == "name":
+            names.sort(key=lambda n: n.lstrip("#").lower())
+        return names
 
     def get_channel(self, name):
         for c in self._channels:

@@ -23,6 +23,22 @@ DEFAULTS = {
     "auto_advert_h": (int, 0),
     # a message that arrives while the app is not in front lights the LEDs in a colour per kind
     "led_notify": (bool, True),
+    # Chats tab: "recent" (newest message first) or "name"; channel list: "added" or "name"
+    "chats_sort": (str, "recent"),
+    "channel_sort": (str, "added"),
+    # Days a channel's messages are kept (a channel can override it). 0 = keep everything.
+    "retention_d": (int, 0),
+    # Quiet hours: no system notification (so no buzzer) between these hours of the day.
+    # Start == end means off. The LEDs still flash.
+    "quiet_start": (int, 0),
+    "quiet_end": (int, 0),
+    # Add a chat node as a contact by itself when it is heard this near (in hops). 0 = off.
+    "auto_add_hops": (int, 0),
+    # Senders (the name on a channel message) whose channel messages are dropped
+    "blocked_senders": (list, []),
+    # This node's position, as decimal degrees ("51.0234"); empty = not advertised
+    "lat": (str, ""),
+    "lon": (str, ""),
     "quick_messages": (list, list(DEFAULT_QUICK_MESSAGES)),
     # title of a meshcore_presets.PRESETS entry, or None when custom_radio is in use
     "preset": (str, meshcore_presets.DEFAULT_PRESET),
@@ -33,12 +49,18 @@ DEFAULTS = {
 
 MAX_QUICK_MESSAGES = 12
 MAX_QUICK_LEN = 150
+SORTS = {"chats_sort": ("recent", "name"), "channel_sort": ("added", "name")}
+MAX_BLOCKED = 50
 _RANGES = {
     "dm_attempts": (1, 4),
     "retry_after_s": (5, 120),
     "max_messages": (20, 500),
     "auto_advert_h": (0, 24 * 30),
     "tx_power": (0, 22),
+    "retention_d": (0, 365),
+    "quiet_start": (0, 23),
+    "quiet_end": (0, 23),
+    "auto_add_hops": (0, 5),
 }
 
 
@@ -128,6 +150,30 @@ class Settings:
             return v
         if typ is bool:
             return bool(value)
+        if name in SORTS:
+            if value in SORTS[name]:
+                return value
+            if default is None:
+                raise ValueError("%s must be one of %s" % (name, ", ".join(SORTS[name])))
+            return default
+        if name == "blocked_senders":
+            return clean_names(value, default)
+        if name in ("lat", "lon"):
+            text = (value or "").strip().replace(",", ".")
+            if text == "":
+                return ""
+            try:
+                v = float(text)
+            except (TypeError, ValueError):
+                if default is None:
+                    raise ValueError("a number in decimal degrees, e.g. 51.0234")
+                return default
+            if abs(v) > (90 if name == "lat" else 180):
+                if default is None:
+                    raise ValueError("between -%d and %d" % (90 if name == "lat" else 180,
+                                                             90 if name == "lat" else 180))
+                return default
+            return text
         if name == "quick_messages":
             return clean_quick_messages(value, default)
         if name == "preset":
@@ -159,6 +205,30 @@ class Settings:
         radio = dict(meshcore_presets.preset_radio(self.get("preset")))
         radio["power"] = self.get("tx_power")
         return radio
+
+
+def clean_names(value, default=None):
+    """A tidy list of names: stripped, non-empty, no duplicates, capped."""
+    if not isinstance(value, (list, tuple)):
+        if default is None:
+            raise ValueError("must be a list")
+        return default
+    out = []
+    for item in value:
+        if isinstance(item, str) and item.strip() and item.strip() not in out:
+            out.append(item.strip()[:64])
+        if len(out) >= MAX_BLOCKED:
+            break
+    return out
+
+
+def in_quiet_hours(start, end, hour):
+    """True when `hour` (0..23) falls in the quiet hours. start == end: off."""
+    if start == end:
+        return False
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end          # over midnight, e.g. 22 .. 7
 
 
 def clean_quick_messages(value, default=None):
