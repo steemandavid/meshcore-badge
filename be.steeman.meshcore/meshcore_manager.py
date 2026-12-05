@@ -82,7 +82,7 @@ REINIT_BACKOFF_MAX_MS = 60000
 # to hand out: everyone who knows the name derives the same one. Removable like any other.
 DEFAULT_CHANNEL = "fri3dcamp"
 
-MESHCORE_APP = "org.fri3d.meshcore"
+MESHCORE_APP = "be.steeman.meshcore"
 NICKNAME_PREFS = MESHCORE_APP
 
 # Marks that the one-time "coprocessor too old -> radio service off" migration has run, so

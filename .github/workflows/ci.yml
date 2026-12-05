@@ -30,10 +30,10 @@ jobs:
           set -e
           for t in tests/test_*.py; do
             echo "── $t"
-            PYTHONPATH=org.fri3d.meshcore python3 "$t"
+            PYTHONPATH=be.steeman.meshcore python3 "$t"
           done
 
       # meshcore.py / meshcore_manager.py / meshcore_boot_service.py import lvgl and mpos, so
       # no test can import them: without this, a syntax error in the UI ships to users.
       - name: App bundle checks
-        run: python3 tools/check_app.py org.fri3d.meshcore --slug org.fri3d.meshcore
+        run: python3 tools/check_app.py be.steeman.meshcore --slug be.steeman.meshcore

@@ -1,6 +1,6 @@
 """Desktop CPython tests for meshcore_version.
 
-Run:  PYTHONPATH=org.fri3d.meshcore python3 tests/test_meshcore_version.py
+Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_version.py
 """
 
 from meshcore_version import (

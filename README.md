@@ -1,8 +1,14 @@
-# MeshCore for MicroPythonOS
+# MeshCore Badge for MicroPythonOS
+
+**This repository is a fork** of [lucid-void/fri3d-meshcore](https://github.com/lucid-void/fri3d-meshcore)
+(v0.6.0, MIT), continued as its own app with the ID **`be.steeman.meshcore`**. It installs next to
+`org.fri3d.meshcore`, not over it, so both have their own identity, contacts and settings. What
+changed compared with upstream is the commit history on top of `23af1a9`; general fixes are sent
+back upstream as pull requests. Maintained by David Steeman.
 
 A [MeshCore](https://meshcore.io/) LoRa mesh client for the Fri3d Camp 2026 badge
-(ESP32-S3 + Seeed Wio-SX1262), packaged as a [MicroPythonOS](https://micropythonos.com) app and
-published on [BadgeHub](https://badgehub.eu) as the **`org.fri3d.meshcore`** project.
+(ESP32-S3 + Seeed Wio-SX1262), packaged as a [MicroPythonOS](https://micropythonos.com) app with
+the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://badgehub.eu)).
 
 - **Companions & contacts** — learns companion nodes from adverts; add one as a contact to chat.
 - **Public `#` channels** — send/receive group messages, interoperable with the MeshCore apps.
@@ -59,7 +65,7 @@ import mpos; print(mpos.io_expander.version)   # want (2, 0, 2) or newer
 ## Layout
 
 ```
-org.fri3d.meshcore/          # the app payload — exactly what ships in the .mpk
+be.steeman.meshcore/          # the app payload — exactly what ships in the .mpk
   MANIFEST.JSON              # app manifest (launcher activity + boot_completed service)
   icon_64x64.png            # the app icon (also what BadgeHub shows)
   meshcore.py               # UI (activities)
@@ -79,22 +85,28 @@ build_mpk.py                # build the .mpk locally (no external deps)
 
 ## Install
 
-**On the badge:** open the **AppStore** app and install **MeshCore**. After launching, enable
+**On the badge:** once this fork is on BadgeHub, open the **AppStore** app and install
+**MeshCore Badge**. Until then, install from source (below). After launching, enable
 **Me → Radio service** (off by default). Only one LoRa app can use the SX1262 at a time — turn
-this off before opening the LoRa Chat app.
+this off before opening the LoRa Chat app, or the upstream MeshCore app if that is installed too.
 
-**From source (development):**
+**From source (development):** copy the app to the badge and verify every file's SHA-256
+(`tools/deploy.py` refuses `ttyACMx`/`ttyUSBx` paths, because those numbers change between sessions):
 ```
-mpremote connect /dev/ttyACM0 fs cp -r org.fri3d.meshcore :/apps/
+ls /dev/serial/by-id/
+python3 tools/deploy.py /dev/serial/by-id/<id>
 ```
-then power-cycle.
+then power-cycle. Equivalently, and unverified:
+```
+mpremote connect /dev/serial/by-id/<id> fs cp -r be.steeman.meshcore :/apps/
+```
 
 ## Develop
 
 Run the off-badge tests (pure CPython, the app dir goes on `PYTHONPATH`):
 ```
-for t in tests/test_*.py; do PYTHONPATH=org.fri3d.meshcore python3 "$t"; done
-python3 tools/check_app.py org.fri3d.meshcore --slug org.fri3d.meshcore
+for t in tests/test_*.py; do PYTHONPATH=be.steeman.meshcore python3 "$t"; done
+python3 tools/check_app.py be.steeman.meshcore --slug be.steeman.meshcore
 ```
 
 Both run in CI on every push (`.github/workflows/ci.yml`), and the release is gated on them.
@@ -105,7 +117,7 @@ fullname matches the folder (and the BadgeHub slug).
 
 Build the package locally:
 ```
-python3 build_mpk.py          # -> org.fri3d.meshcore_<version>.mpk
+python3 build_mpk.py          # -> be.steeman.meshcore_<version>.mpk
 ```
 
 ## Release
@@ -129,7 +141,7 @@ fields (categories, badges, license, git URL, icon) are workflow inputs.
 
 Two things that are easy to get wrong and fail silently:
 
-- **The BadgeHub slug must equal the app fullname** (`org.fri3d.meshcore`). The AppStore takes
+- **The BadgeHub slug must equal the app fullname** (`be.steeman.meshcore`). The AppStore takes
   the app's fullname *from the slug*, installs into `apps/<slug>`, and its unzipper rejects a
   `.mpk` whose single top-level folder is anything else.
 - **The `.mpk` must be uploaded.** BadgeHub does not bundle one for you: the AppStore scans the
@@ -137,20 +149,22 @@ Two things that are easy to get wrong and fail silently:
   the loose sources gives users "Download failed".
 
 The `BADGEHUB_API_TOKEN` repo secret must be a token for **this** project; mint one with
-`POST https://badgehub.eu/api/v3/projects/org.fri3d.meshcore/token` while logged in to
+`POST https://badgehub.eu/api/v3/projects/be.steeman.meshcore/token` while logged in to
 badgehub.eu.
 
 Build the package locally (for sideloading):
 ```
-python3 build_mpk.py          # -> org.fri3d.meshcore_<version>.mpk
+python3 build_mpk.py          # -> be.steeman.meshcore_<version>.mpk
 ```
 
 ## License & credits
 
-MIT — © 2025 lucid-void. See [LICENSE](LICENSE).
+MIT — © 2025 lucid-void, © 2026 David Steeman (fork). See [LICENSE](LICENSE).
 
 Adapts / interoperates with these MIT-licensed works (full notices in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
+
+- **[fri3d-meshcore](https://github.com/lucid-void/fri3d-meshcore)** © lucid-void — the app this fork started from.
 
 - **[python-pure25519](https://github.com/warner/python-pure25519)** © Brian Warner — Ed25519 math.
 - **[meshcore-pi](https://github.com/brianwiddas/meshcore-pi)** © Brian Widdas — X25519 + identity crypto, reference impl.
@@ -159,7 +173,7 @@ Adapts / interoperates with these MIT-licensed works (full notices in
 
 The chat font is **[Archivo Narrow](https://github.com/Omnibus-Type/ArchivoNarrow)** © The
 Archivo Narrow Project Authors, used under the **SIL Open Font License 1.1** — not MIT (the
-licence ships with the font at `org.fri3d.meshcore/fonts/OFL.txt`, as the OFL requires). It is
+licence ships with the font at `be.steeman.meshcore/fonts/OFL.txt`, as the OFL requires). It is
 the upstream Regular, subset to Latin-1 so it costs 17 KB of badge flash instead of 91 KB, and
 it fits ~57 characters on a chat line where LVGL's built-in Montserrat fits 42.
 
