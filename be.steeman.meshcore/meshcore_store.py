@@ -14,11 +14,12 @@ import os
 
 def safe_name(s):
     """A filename-safe version of a key (a channel name or a hex public key)."""
+    # Plain ASCII tests rather than str.isalnum(): MicroPython's str has no isalnum, which is
+    # the kind of difference the desktop tests cannot see.
     out = []
     for b in str(s).encode("utf-8"):
-        c = chr(b)
-        if (c.isalnum() and b < 128) or c in "-_.":
-            out.append(c)
+        if (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122) or b in (45, 46, 95):
+            out.append(chr(b))            # 0-9 A-Z a-z  -  .  _
         else:
             out.append("_%02x" % b)
     return "".join(out)[:80]

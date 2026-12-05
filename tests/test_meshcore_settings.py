@@ -86,6 +86,24 @@ def test_out_of_range_falls_back_and_is_refused():
     print("validation: ok")
 
 
+def test_store_quirks_fall_back_to_defaults():
+    # MicroPythonOS's SharedPreferences hands back {} for a missing dict, and ints stored in
+    # a string; neither may make a setting unusable
+    p = FakePrefs()
+    p.data.update({"custom_radio": {}, "dm_attempts": "3", "quick_messages": "nope",
+                   "preset": 5, "led_notify": 1})
+    p.get_dict = lambda k, d: {}
+    s = ms.Settings(p)
+    _assert(s.get("custom_radio") is None)
+    _assert(s.get("dm_attempts") == 3)
+    _assert(s.get("quick_messages") == ms.DEFAULT_QUICK_MESSAGES)
+    _assert(s.get("preset") == mp.DEFAULT_PRESET and s.get("led_notify") is True)
+    _assert(s.radio()["freq"] == 869.618)
+    ok, _ = s.set("custom_radio", {})
+    _assert(ok and s.get("custom_radio") is None)
+    print("store quirks: ok")
+
+
 def test_set_and_roundtrip():
     p = FakePrefs()
     s = ms.Settings(p)

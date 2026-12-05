@@ -205,11 +205,23 @@ def test_discovered_keeps_every_node_type():
         pkt = mm.MeshCorePacket(mm.make_header(mm.ROUTE_TYPE_FLOOD, mm.PAYLOAD_TYPE_ADVERT),
                                 mm.encode_path_len(0), b"", payload)
         m._ingest(pkt.to_bytes(), rssi=-90, snr=5)
-    found = {n["type_name"]: n for n in m.get_discovered()}
-    _assert(set(found) == {"repeater", "room", "sensor", "chat"}, found)
-    _assert(found["chat"]["name"] != "" and len(found) == 4)
-    # only chat nodes become contacts; the others say why they cannot
-    _assert(m.add_contact(found["chat"]["pubkey"])[0])
+    nodes = m.get_discovered()
+    found = {n["name"]: n for n in nodes}
+    _assert({n["type_name"] for n in nodes} == {"repeater", "room", "sensor", "chat"}, nodes)
+    _assert(len(nodes) == 5, [n["name"] for n in nodes])
+    _assert(found["chat e5"]["type_name"] == "chat")          # it advertised no name
+    # a packet that arrived damaged (an impossible type, undecodable "name") is not a node
+    payload = bytes([0x72]) + bytes(range(1, 32)) + struct.pack("<I", 1) + b"\x00" * 64 \
+        + bytes([0x8F]) + bytes([0xF5, 0x0E, 0xA1])
+    before = len(m.get_discovered())
+    m._ingest(mm.MeshCorePacket(mm.make_header(mm.ROUTE_TYPE_FLOOD, mm.PAYLOAD_TYPE_ADVERT),
+                                mm.encode_path_len(0), b"", payload).to_bytes(), rssi=-114, snr=-12)
+    _assert(len(m.get_discovered()) == before)
+    payload = bytes([0x72]) + bytes(range(1, 32)) + struct.pack("<I", 1) + b"\x00" * 64 \
+        + bytes([0x82])                          # a repeater that advertises no name
+    m._ingest(mm.MeshCorePacket(mm.make_header(mm.ROUTE_TYPE_FLOOD, mm.PAYLOAD_TYPE_ADVERT),
+                                mm.encode_path_len(0), b"", payload).to_bytes(), rssi=-90, snr=6)
+    _assert(m.get_node("72" + bytes(range(1, 32)).hex())["name"] == "repeater 72")
     print("discovered: ok")
 
 

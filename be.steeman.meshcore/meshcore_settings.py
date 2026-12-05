@@ -57,9 +57,11 @@ class Settings:
         typ, default = DEFAULTS[name]
         try:
             raw = self._read(name, typ, default)
+            return self._clean(name, raw, default)
         except Exception:
+            # unreadable or invalid: the default. The preference store is a file that an
+            # interrupted write or an older app version can leave in any state.
             return default
-        return self._clean(name, raw, default)
 
     def set(self, name, value):
         """Validate and store a setting. Returns (ok, error_or_None)."""
@@ -135,8 +137,8 @@ class Settings:
                 raise ValueError("unknown preset")
             return value
         if name == "custom_radio":
-            if value is None:          # no custom configuration: the preset is used
-                return None
+            if not value:              # no custom configuration: the preset is used
+                return None            # (SharedPreferences returns {} for a missing dict)
             ok, err = meshcore_presets.check_radio(value)
             if not ok:
                 raise ValueError(err)

@@ -1,169 +1,74 @@
 # MeshCore client UI.
 #
-# Thin views on top of MeshCoreManager, which owns the radio and receives/sends in the
-# background (started at boot by MeshCoreBootService when the radio service is enabled).
+# Views on top of MeshCoreManager, which owns the radio and receives/sends in the background
+# (started at boot by MeshCoreBootService when the radio service is enabled).
 #
-#   MeshCoreHome        -- launcher activity. Tabview: Channels (tap chat, trash to remove),
-#                          Companions (learned this session; tap to add as contact),
-#                          Contacts (persisted; tap chat, trash to remove), and a gear tab
-#                          (radio service on/off, diagnostics, identity).
-#   ChannelChatActivity -- per public #channel chat: message list + input + send.
-#   DMChatActivity      -- per-contact 1:1 encrypted chat (X25519 + AES-128 + HMAC).
+#   MeshCoreHome              -- launcher activity. Tabs: Chats, Contacts (contacts or
+#                                discovered nodes), Channels, and a gear tab (service, radio
+#                                settings, identity).
+#   ChannelChatActivity / DMChatActivity -- one conversation, both built by ChatActivity.
+#   QuickPickActivity         -- the quick messages: one press puts one in your message.
+#   QuickMessagesActivity     -- edit that list.
+#   SettingsListActivity      -- a list of settings, each edited with the OS's InputActivity.
+#   AddChannelActivity        -- a public #channel, or a private one with a key or a link.
+#   ShareQRActivity           -- a contact or a channel as a QR code.
+#
+# Input: everything is a real button, so it works with the joystick (focus ring, A = choose),
+# with a tap on the touch screen, and with X = back (the system's). MENU is the system drawer,
+# except where a screen takes it over: in a chat it shows or hides the keyboard.
 #
 # Only one LoRa app can own the shared SX1262, so turn the radio service off before using
-# the LoRa Chat app.
-# Companions are learned (UNVERIFIED -- advert signatures aren't checked) and kept in RAM;
-# only once you ADD one as a contact can you chat, and the contact + history are persisted.
-# Repeaters/rooms/sensors are ignored -- the badge only deals with companions.
+# another LoRa app.
+# Adverts are learned UNVERIFIED (their signatures are not checked); only a chat node that you
+# ADD as a contact can exchange DMs with you, and the contact + history are persisted.
 
-import os
 import lvgl as lv
 
-from mpos import (Activity, Intent, MposKeyboard, InputActivity, DisplayMetrics, FontManager,
+from mpos import (Activity, Intent, MposKeyboard, InputActivity, DisplayMetrics,
                   add_focus_border)
+from mpos.ui.input_manager import InputManager      # navigation gating (the MENU button)
 
-from meshcore_manager import MeshCoreManager
-# Imported at module load, like meshcore_manager's siblings: a lazy import inside a function
-# runs after the app dir has left sys.path and fails on MicroPython.
+from meshcore_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
+from meshcore_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES
 import meshcore_version
+import meshcore_presets
+import meshcore_settings
+# The UI helpers. Imported at module load like every sibling: a lazy import inside a function
+# runs after the app dir has left sys.path and fails on MicroPython.
+from meshcore_ui import (BTN_BG, RED, WHITE, GREEN, GREY, ACCENT, narrow_font, focusable, dark,
+                         bare, hrow, label, hint, button, rows_container, list_row, refocus,
+                         dialog, confirm, notice, menu, chat_text, show_chat, send_mark, ago)
 
-# Buttons default to the theme's accent colour, and the focus ring is that same colour --
-# so the selection is invisible on them. Give buttons a dark neutral fill (distinct from the
-# screen background) so the accent-coloured focus ring reads clearly.
-_BTN_BG = 0x39404B
-_BADGE_BG = 0xC0392B
+try:
+    from mpos.ui import STAR_SYMBOL, QR_SYMBOL
+except Exception:                       # an OS without the extra symbols
+    STAR_SYMBOL, QR_SYMBOL = lv.SYMBOL.OK, lv.SYMBOL.SD_CARD
 
-_NARROW_FONT = None
-
-def _load_narrow_font():
-    """Chat messages in a narrow face: ~57 characters per line instead of Montserrat's 42.
-
-    Archivo Narrow (OFL 1.1, subset to Latin-1 -- see fonts/OFL.txt), rendered by tiny_ttf.
-    """
-    global _NARROW_FONT
-    if _NARROW_FONT is None:
-        try:
-            mydir = os.path.dirname(os.path.abspath(__file__))
-            font = FontManager.getFont(size=14,
-                                       ttf=f"M:{mydir}/fonts/ArchivoNarrow-Regular.ttf")
-            # The send marks in a chat line (lv.SYMBOL.OK / CLOSE / REFRESH) are FontAwesome
-            # glyphs from LVGL's private-use range -- no text font has them. Without this
-            # fallback every message renders its delivery tick as an empty box.
-            font.fallback = lv.font_montserrat_14
-            _NARROW_FONT = font
-        except Exception as e:
-            print("MeshCore: narrow font unavailable, using montserrat:", repr(e))
-            _NARROW_FONT = lv.font_montserrat_14
-    return _NARROW_FONT
+MODE_CONTACTS = 0
+MODE_DISCOVERED = 1
 
 
-_outline_warned = False
+def _row_key(*parts):
+    return tuple(str(p) for p in parts)
 
 
-def _focusable(obj):
-    """Tag a widget as one of ours (so _sync_tab_focus() can park it) and give it a focus
-    ring that our layout cannot eat.
-
-    The theme marks focus with an OUTLINE, which LVGL draws OUTSIDE the widget's box -- and a
-    list row is exactly as big as the buttons in it, so the ring lands outside the row and is
-    clipped away: nothing at all on a full-width row (Public), and just the one curved edge
-    that fits in the 6px gap next to the trash button (")") on the others. A BORDER is drawn
-    inside the widget, so nothing can clip it; add_focus_border also keeps the highlight off
-    touch-only use until the joystick is actually moved."""
-    global _outline_warned
-    obj.add_flag(lv.obj.FLAG.USER_1)
-    try:
-        obj.set_style_outline_width(0, lv.PART.MAIN | lv.STATE.FOCUS_KEY)
-        obj.set_style_outline_width(0, lv.PART.MAIN | lv.STATE.FOCUSED)
-    except Exception as e:                       # keep the (clipped) outline over no app
-        if not _outline_warned:
-            _outline_warned = True
-            print("MeshCore: could not drop the theme focus outline:", repr(e))
-    add_focus_border(obj, width=2)
-    return obj
-
-
-def _dark(btn):
-    btn.set_style_bg_color(lv.color_hex(_BTN_BG), 0)
-    return _focusable(btn)
-
-
-def _channel_label(name, kind):
-    """How a channel shows up in the list.
-
-    The name already carries its own marking -- a hashtag channel IS "#name" -- so the list
-    must not add another "#" (that is where the "# #test" came from). A private channel has
-    no "#" (its key is not derivable from the name), so it gets a closed-eye instead."""
-    if kind == "private":
-        return lv.SYMBOL.EYE_CLOSE + " " + name
-    return name
-
-
-def _send_mark(m, ok_key):
-    """Delivery state of one of our own messages, as a trailing symbol.
-
-    ok_key is what counts as proof: a DM is "delivered" when the recipient's ack comes back;
-    a channel message is "confirmed" when we hear a repeater re-flood it (channels have no
-    acks). In between, a resend in flight shows the refresh symbol, and a message we gave up
-    on shows a cross."""
-    if m.get(ok_key):
-        return " " + lv.SYMBOL.OK
-    if m.get("failed"):
-        return " " + lv.SYMBOL.CLOSE
-    if m.get("attempt"):
-        return " " + lv.SYMBOL.REFRESH
-    return ""
-
-
-# --- chat rendering: the "unread" divider ---------------------------------- #
-# A chat is one big wrapped label, so the divider is a text line and "scroll to it" means
-# scrolling the message area to that line's y (which get_letter_pos gives us, wrapping and
-# all). read_count is frozen when the chat opens, so the line stays put while you read.
-_UNREAD_LINE = "---------- new ----------"
-
-
-def _chat_text(msgs, read_count, fmt):
-    """Render message lines, with the divider after the first read_count messages.
-
-    Returns (text, divider_char) where divider_char is the character index the divider
-    line starts at, or -1 when there is no divider (nothing unread, or nothing read)."""
-    lines = []
-    divider = -1
-    for i, m in enumerate(msgs):
-        if i == read_count and 0 < i < len(msgs):
-            divider = sum(len(line) + 1 for line in lines)   # + the newlines
-            lines.append(_UNREAD_LINE)
-        lines.append(fmt(m))
-    return "\n".join(lines), divider
-
-
-def _show_chat(label, area, text, divider, scroll):
-    label.set_text(text)
-    if area is None:
-        return
-    try:
-        if divider < 0:
-            area.scroll_to_y(0x7FFFFFFF, False)     # all read: follow the newest (clamped)
-        elif scroll:
-            area.update_layout()                    # wrapping must be settled before we ask
-            pos = lv.point_t()
-            label.get_letter_pos(divider, pos)
-            area.scroll_to_y(max(0, pos.y - 4), False)
-    except Exception as e:
-        print("MeshCore: chat scroll skipped:", repr(e))
-
-
+# --------------------------------------------------------------------------- #
+# Home: the four tabs
+# --------------------------------------------------------------------------- #
 class MeshCoreHome(Activity):
 
     def __init__(self):
         super().__init__()
         self.manager = None
         self.tabview = None
-        self.nodes_list = None
+        self.chats_list = None
+        self.contacts_list = None
         self.channels_list = None
-        self.dms_list = None
+        self.seg_buttons = {}
+        self.mode = MODE_CONTACTS
         self.name_label = None
         self.identity_label = None
+        self.radio_label = None
         self.gen_id_btn = None
         self.backup_id_btn = None
         self.advert_btn = None
@@ -175,6 +80,8 @@ class MeshCoreHome(Activity):
         self._keygen_busy = False       # guard: one keygen thread at a time
         self._advert_busy = False       # guard: one advertise thread at a time
         self._sub = None
+        self._focused = None            # key of the list row that has (or had) the focus
+        self._row_buttons = {}          # key -> the row's name button, for restoring focus
         # Once per app launch, not once per resume: MicroPythonOS builds a fresh
         # MeshCoreHome per launch, while returning from a chat activity resumes this same
         # instance -- so an instance attribute nags on launch and not on every tab round-trip.
@@ -186,9 +93,9 @@ class MeshCoreHome(Activity):
         self.tabview = tabview
         tabview.set_tab_bar_size(36)
 
+        self._build_chats_tab(tabview.add_tab("Chats"))
+        self._build_contacts_tab(tabview.add_tab("Contacts"))
         self._build_channels_tab(tabview.add_tab("Channels"))
-        self._build_nodes_tab(tabview.add_tab("Companions"))
-        self._build_dms_tab(tabview.add_tab("Contacts"))
         self._build_me_tab(tabview.add_tab(lv.SYMBOL.SETTINGS))   # "Me" -> a gear icon
 
         # make the settings/gear tab narrow (it's just an icon) so the others get more room
@@ -200,7 +107,8 @@ class MeshCoreHome(Activity):
         except Exception as e:
             print("MeshCoreHome: tab-bar sizing skipped:", repr(e))
 
-        tabview.add_event_cb(lambda e: self._sync_tab_focus(), lv.EVENT.VALUE_CHANGED, None)
+        tabview.add_event_cb(lambda e: (self._sync_tab_focus(), self._refocus()),
+                             lv.EVENT.VALUE_CHANGED, None)
         self._sync_tab_focus()
 
         self.setContentView(screen)
@@ -245,97 +153,247 @@ class MeshCoreHome(Activity):
             for i in range(o.get_child_count()):
                 stack.append(o.get_child(i))
 
-    # --- shared row + confirm helpers -------------------------------------- #
-    def _rows_container(self, tab):
-        """Style a tab as a flex column and return a scrollable child container for rows."""
-        tab.set_flex_flow(lv.FLEX_FLOW.COLUMN)
-        tab.set_style_pad_all(6, 0)
-        tab.set_style_pad_gap(6, 0)
-        c = lv.obj(tab)
-        c.set_width(lv.pct(100))
-        c.set_flex_grow(1)
-        c.set_flex_flow(lv.FLEX_FLOW.COLUMN)
-        c.set_style_pad_all(0, 0)
-        c.set_style_pad_gap(4, 0)
-        c.set_style_border_width(0, 0)
-        c.set_style_bg_opa(lv.OPA.TRANSP, 0)
-        return c
+    def _rebuild(self, container, build):
+        """Empty a list and fill it again, with the focus back on the row that had it.
 
-    def _list_row(self, parent, text, on_open, on_delete=None, badge=0):
-        """A row: name button (tap = open), an unread badge, and an optional red trash button."""
-        row = lv.obj(parent)
-        row.set_width(lv.pct(100))
-        row.set_height(lv.SIZE_CONTENT)
-        row.set_flex_flow(lv.FLEX_FLOW.ROW)
-        row.set_flex_align(lv.FLEX_ALIGN.SPACE_BETWEEN, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
-        row.set_style_pad_all(0, 0)
-        row.set_style_pad_gap(6, 0)
-        row.set_style_border_width(0, 0)
-        row.set_style_bg_opa(lv.OPA.TRANSP, 0)
-        nb = _dark(lv.button(row))
-        nb.set_flex_grow(1)
-        nb.add_event_cb(lambda e: on_open(), lv.EVENT.CLICKED, None)
-        nl = lv.label(nb)
-        nl.set_text(text)
-        nl.set_long_mode(lv.label.LONG_MODE.WRAP)
-        nl.set_width(lv.pct(100))
-        if badge:
-            bl = lv.label(row)
-            bl.set_text(str(badge) if badge < 100 else "99+")
-            bl.set_style_bg_color(lv.color_hex(_BADGE_BG), 0)
-            bl.set_style_bg_opa(lv.OPA.COVER, 0)
-            bl.set_style_text_color(lv.color_hex(0xFFFFFF), 0)
-            bl.set_style_pad_all(5, 0)
-            bl.set_style_radius(12, 0)
-        if on_delete is not None:
-            db = _focusable(lv.button(row))
-            db.set_style_bg_color(lv.color_hex(0xC0392B), 0)   # red = destructive
-            db.add_event_cb(lambda e: on_delete(), lv.EVENT.CLICKED, None)
-            lv.label(db).set_text(lv.SYMBOL.TRASH)
-        return row
+        Messages arrive while the list is on screen; without this every refresh would drop the
+        focus ring (the focused row is deleted), and the joystick would start over at the top."""
+        if container is None:
+            return
+        keep = self._focused
+        self._row_buttons = {}
+        container.clean()
+        build()
+        self._sync_tab_focus()
+        if keep in self._row_buttons:
+            refocus(self._row_buttons[keep])
 
-    @staticmethod
-    def _hint(parent, text):
-        lbl = lv.label(parent)
-        lbl.set_text(text)
-        lbl.set_long_mode(lv.label.LONG_MODE.WRAP)
-        lbl.set_width(lv.pct(100))
+    def _row(self, key, parent, title, on_open, **kw):
+        def _focused(k=key):
+            self._focused = k
+        btn = list_row(parent, title, on_open, on_focus=_focused, **kw)
+        self._row_buttons[key] = btn
+        return btn
 
-    @staticmethod
-    def _close_mbox(mbox):
+    def _refocus(self):
+        """After a tab switch: the row that was focused on this tab gets the ring back."""
         try:
-            mbox.close()
+            btn = self._row_buttons.get(self._focused)
+            if btn is not None:
+                refocus(btn)
         except Exception:
             pass
 
-    def _confirm(self, text, on_yes, yes="OK", no="Cancel"):
-        # Remember what had focus: when the dialog closes, LVGL hands focus to whatever is next
-        # in the input group, which was jumping the tabview to another tab. Restore it instead.
-        grp = None
-        prev = None
-        try:
-            grp = lv.group_get_default()
-            prev = grp.get_focused()
-        except Exception:
-            pass
+    # --- Chats tab ---------------------------------------------------------- #
+    def _build_chats_tab(self, tab):
+        bar = hrow(tab)
+        self.mark_read_btn = button(bar, "Mark all read", self._mark_all_read)
+        self.mark_read_lbl = self.mark_read_btn.get_child(0)
+        self.chats_list = rows_container(tab)
 
-        def _restore():
-            try:
-                if grp is not None and prev is not None:
-                    grp.focus_obj(prev)
-            except Exception:
-                pass
+    def _refresh_chats(self):
+        m = MeshCoreManager.get_instance()
+        convs = m.get_conversations()
+        unread = sum(c["unread"] for c in convs)
+        self.mark_read_lbl.set_text("Mark all read" + (" (%d)" % unread if unread else ""))
 
-        mbox = lv.msgbox()
-        mbox.set_width(DisplayMetrics.pct_of_width(80))
-        mbox.add_text(text)
-        yb = mbox.add_footer_button(yes)
-        yb.add_event_cb(lambda e: (self._close_mbox(mbox), _restore(), on_yes()),
-                        lv.EVENT.CLICKED, None)
-        if no:                                  # omit for a plain "OK" notice
-            nb = mbox.add_footer_button(no)
-            nb.add_event_cb(lambda e: (self._close_mbox(mbox), _restore()),
-                            lv.EVENT.CLICKED, None)
+        def _fill():
+            if not convs:
+                hint(self.chats_list, "No conversations yet. Channels and contacts you chat "
+                                      "with are listed here, newest first.")
+            for c in convs:
+                icon = lv.SYMBOL.CALL if c["kind"] == "dm" else self._channel_icon(c["key"])
+                self._row(("chat", c["key"]), self.chats_list, c["title"],
+                          lambda k=c["key"], kind=c["kind"]: self._open_chat(k, kind),
+                          sub=c["last_text"] or "no messages yet", badge=c["unread"], icon=icon)
+        self._rebuild(self.chats_list, _fill)
+
+    @staticmethod
+    def _channel_icon(name):
+        kind = MeshCoreManager.get_instance().channel_kind(name)
+        if kind == "private":
+            return lv.SYMBOL.EYE_CLOSE
+        return lv.SYMBOL.EYE_OPEN if kind == "hashtag" else lv.SYMBOL.AUDIO
+
+    def _open_chat(self, key, kind):
+        cls = DMChatActivity if kind == "dm" else ChannelChatActivity
+        extra = {"pubkey": key} if kind == "dm" else {"channel": key}
+        self.startActivity(Intent(activity_class=cls, extras=extra))
+
+    def _mark_all_read(self):
+        MeshCoreManager.get_instance().mark_all_read()
+
+    # --- Contacts tab ------------------------------------------------------- #
+    def _build_contacts_tab(self, tab):
+        bar = hrow(tab)
+        self.seg_buttons[MODE_CONTACTS] = button(bar, "Contacts", lambda: self._set_mode(MODE_CONTACTS), grow=1)
+        self.seg_buttons[MODE_DISCOVERED] = button(bar, "Discovered", lambda: self._set_mode(MODE_DISCOVERED), grow=1)
+        self.contacts_list = rows_container(tab)
+
+    def _set_mode(self, mode):
+        self.mode = mode
+        self._focused = None
+        self._refresh_contacts()
+
+    def _refresh_contacts(self):
+        if self.contacts_list is None:
+            return
+        for mode, btn in self.seg_buttons.items():
+            btn.set_style_bg_color(lv.color_hex(ACCENT if mode == self.mode else BTN_BG), 0)
+        if self.mode == MODE_DISCOVERED:
+            self._refresh_discovered()
+        else:
+            self._refresh_contact_list()
+
+    def _refresh_contact_list(self):
+        m = MeshCoreManager.get_instance()
+
+        def _fill():
+            if not m.has_identity():
+                hint(self.contacts_list, "Generate an identity (" + lv.SYMBOL.SETTINGS +
+                     " tab) to use DMs")
+                return
+            contacts = m.get_contacts()
+            if not contacts:
+                hint(self.contacts_list, "No contacts yet. Open Discovered and pick a chat node "
+                                         "that advertised itself.")
+            for c in contacts:
+                pub = c.get("pubkey")
+                if not pub:
+                    continue
+                name = c.get("name") or ("id " + c.get("id", "??"))
+                fav = bool(c.get("fav"))
+                self._row(("contact", pub), self.contacts_list, "%s  %s" % (name, c.get("id", "")),
+                          lambda p=pub, t=c.get("type"): self._open_contact(p, t),
+                          sub=self._contact_sub(c),
+                          badge=m.get_unread(pub),
+                          buttons=[(STAR_SYMBOL, GREEN if fav else BTN_BG,
+                                    lambda p=pub, f=fav: self._favorite(p, not f)),
+                                   (lv.SYMBOL.TRASH, RED, lambda p=pub, n=name: self._ask_delete_contact(p, n))])
+        self._rebuild(self.contacts_list, _fill)
+
+    @staticmethod
+    def _contact_sub(c):
+        parts = [c.get("type_name") or "chat"]
+        rssi = c.get("rssi")
+        if rssi is not None:
+            parts.append("%ddBm" % rssi)
+        path = c.get("path")
+        if path:
+            hops = ((c.get("path_raw") or 0) & 63) or len(path)
+            parts.append("%d hop%s" % (hops, "" if hops == 1 else "s"))
+        return "  ".join(parts)
+
+    def _open_contact(self, pubkey_hex, node_type):
+        if node_type not in (None, ADV_TYPE_CHAT):
+            notice("This is a %s, not a chat node, so it cannot be messaged."
+                   % ADV_TYPE_NAMES.get(node_type, "node"))
+            return
+        self._open_chat(pubkey_hex, "dm")
+
+    def _favorite(self, pubkey_hex, on):
+        MeshCoreManager.get_instance().set_favorite(pubkey_hex, on)
+
+    def _refresh_discovered(self):
+        m = MeshCoreManager.get_instance()
+
+        def _fill():
+            nodes = m.get_discovered()
+            if not nodes:
+                hint(self.contacts_list, "Nothing heard yet. Nodes that advertise themselves "
+                                         "show up here while the radio service is on.")
+            for n in nodes:
+                pub = n.get("pubkey")
+                name = n.get("name") or ("id " + n.get("id", "??"))
+                mark = ("  " + lv.SYMBOL.OK) if m.is_contact(pub) else ""
+                rssi = n.get("rssi")
+                parts = [n.get("type_name") or "node"]
+                if rssi is not None:
+                    parts.append("%ddBm" % rssi)
+                parts.append("%s hop%s" % (n.get("hops", 0), "" if n.get("hops", 0) == 1 else "s"))
+                parts.append(ago(m.since_heard(n)))
+                self._row(("node", pub), self.contacts_list, "%s  %s%s" % (name, n.get("id", ""), mark),
+                          lambda p=pub, t=n.get("type"): self._node_tapped(p, t),
+                          sub="  ".join(parts))
+        self._rebuild(self.contacts_list, _fill)
+
+    def _node_tapped(self, pubkey_hex, node_type):
+        m = MeshCoreManager.get_instance()
+        if node_type != ADV_TYPE_CHAT:
+            notice("A %s. Only chat nodes can be messaged from this badge (for now)."
+                   % ADV_TYPE_NAMES.get(node_type, "node"))
+            return
+        if not m.is_contact(pubkey_hex):
+            ok, err = m.add_contact(pubkey_hex)
+            if not ok:
+                notice("Could not add it: %s" % err)
+                return
+        self._open_chat(pubkey_hex, "dm")
+
+    def _ask_delete_contact(self, pubkey_hex, name):
+        confirm("Remove contact %s?\n(this also deletes the chat history)" % name,
+                lambda: self._do_remove_contact(pubkey_hex), yes="Delete")
+
+    def _do_remove_contact(self, pubkey_hex):
+        MeshCoreManager.get_instance().remove_contact(pubkey_hex)
+        lv.async_call(lambda _: self._refresh_all(), None)
+
+    # --- Channels tab ------------------------------------------------------- #
+    def _build_channels_tab(self, tab):
+        add_btn = button(tab, lv.SYMBOL.PLUS + " New channel", self._prompt_add_channel)
+        self.channels_list = rows_container(tab)
+
+    def _refresh_channels(self):
+        m = MeshCoreManager.get_instance()
+
+        def _fill():
+            for name in m.get_channel_names():
+                kind = m.channel_kind(name)
+                self._row(("channel", name), self.channels_list, name,
+                          lambda n=name: self._open_chat(n, "channel"),
+                          sub={"public": "the public channel, everyone has it",
+                               "hashtag": "public #channel: anyone who knows the name can join",
+                               "private": "private: only with the key"}[kind],
+                          badge=m.get_unread(name), icon=self._channel_icon(name),
+                          buttons=[(QR_SYMBOL, BTN_BG, lambda n=name: self._share_channel(n))]
+                          + ([] if name == "Public" else
+                             [(lv.SYMBOL.TRASH, RED, lambda n=name: self._ask_delete_channel(n))]))
+        self._rebuild(self.channels_list, _fill)
+
+    def _share_channel(self, name):
+        uri = MeshCoreManager.get_instance().channel_uri(name)
+        if not uri:
+            return
+        self.startActivity(Intent(activity_class=ShareQRActivity, extras={
+            "uri": uri, "title": name,
+            "note": "Scan in the MeshCore app (Channels, +)\nto join this channel."}))
+
+    def _ask_delete_channel(self, name):
+        confirm("Delete channel %s?\n(its messages are deleted too)" % name,
+                lambda: self._do_remove_channel(name), yes="Delete")
+
+    def _do_remove_channel(self, name):
+        MeshCoreManager.get_instance().remove_channel(name)
+        lv.async_call(lambda _: self._refresh_all(), None)
+
+    def _prompt_add_channel(self):
+        self.startActivityForResult(Intent(activity_class=AddChannelActivity),
+                                    self._on_add_channel)
+
+    def _on_add_channel(self, result):
+        if not result or not result.get("result_code"):
+            return
+        data = result.get("data", {})
+        name = (data.get("name") or "").strip()
+        key = (data.get("key") or "").strip()
+        if not name and not key:
+            return
+        ok, err = MeshCoreManager.get_instance().add_channel(name, key)
+        print("MeshCore: add_channel(%r, key=%s) -> ok=%s err=%s"
+              % (name, "yes" if key else "no (public #channel)", ok, err))
+        if not ok:
+            confirm("Could not add it:\n%s" % err, lambda: None, yes="OK", no="")
+        lv.async_call(lambda _: self._refresh_all(), None)
 
     # --- unsupported-firmware notice ---------------------------------------- #
     def _nag_if_unsupported(self):
@@ -447,140 +505,8 @@ class MeshCoreHome(Activity):
         except Exception:
             pass
 
-    # --- Channels tab ------------------------------------------------------- #
-    def _build_channels_tab(self, tab):
-        add_btn = _dark(lv.button(tab))
-        add_btn.set_width(lv.pct(100))
-        add_btn.add_event_cb(lambda e: self._prompt_add_channel(), lv.EVENT.CLICKED, None)
-        lv.label(add_btn).set_text(lv.SYMBOL.PLUS + " New channel")
-        self.channels_list = self._rows_container(tab)
 
-    def _refresh_channels(self):
-        if self.channels_list is None:
-            return
-        self.channels_list.clean()
-        m = MeshCoreManager.get_instance()
-        for name in m.get_channel_names():
-            on_del = None if name == "Public" else (lambda n=name: self._ask_delete_channel(n))
-            self._list_row(self.channels_list, _channel_label(name, m.channel_kind(name)),
-                           lambda n=name: self._open_channel(n), on_del,
-                           badge=m.get_unread(name))
-        self._sync_tab_focus()
-
-    def _ask_delete_channel(self, name):
-        self._confirm("Delete channel %s?" % name,
-                      lambda: self._do_remove_channel(name), yes="Delete")
-
-    def _do_remove_channel(self, name):
-        MeshCoreManager.get_instance().remove_channel(name)
-        lv.async_call(lambda _: self._refresh_channels(), None)
-
-    def _open_channel(self, name):
-        self.startActivity(Intent(activity_class=ChannelChatActivity, extras={"channel": name}))
-
-    def _prompt_add_channel(self):
-        self.startActivityForResult(Intent(activity_class=AddChannelActivity),
-                                    self._on_add_channel)
-
-    def _on_add_channel(self, result):
-        if not result or not result.get("result_code"):
-            return
-        data = result.get("data", {})
-        name = (data.get("name") or "").strip()
-        key = (data.get("key") or "").strip()
-        if not name:
-            return
-        ok, err = MeshCoreManager.get_instance().add_channel(name, key)
-        print("MeshCore: add_channel(%r, key=%s) -> ok=%s err=%s"
-              % (name, "yes" if key else "no (public #channel)", ok, err))
-        if not ok:
-            self._confirm("Could not add it:\n%s" % err, lambda: None, yes="OK", no="")
-        lv.async_call(lambda _: self._refresh_channels(), None)
-
-    # --- Companions tab (learned nodes; tap to add as contact) -------------- #
-    def _build_nodes_tab(self, tab):
-        self.nodes_list = lv.list(tab)
-        self.nodes_list.set_size(lv.pct(100), lv.pct(100))
-
-    def _refresh_nodes(self):
-        if self.nodes_list is None:
-            return
-        self.nodes_list.clean()
-        m = MeshCoreManager.get_instance()
-        companions = m.get_learned_companions()
-        if not companions:
-            self.nodes_list.add_text("No companions heard yet. Nearby chat nodes show up "
-                                     "here; tap one to add it as a contact.")
-            self._sync_tab_focus()
-            return
-        self.nodes_list.add_text("Tap a companion to add it as a contact")
-        for n in companions:
-            name = n.get("name") or ("id " + n.get("id", "??"))
-            pub = n.get("pubkey")
-            rssi = n.get("rssi")
-            is_c = m.is_contact(pub) if pub else False
-            mark = (" " + lv.SYMBOL.OK) if is_c else ""
-            label = "%s%s  %s%s" % (
-                name, mark,
-                ("%sdBm  " % rssi) if rssi is not None else "",
-                n.get("id", ""))
-            btn = _focusable(self.nodes_list.add_button(None, label))
-            if pub:
-                btn.add_event_cb(lambda e, p=pub, nm=name: self._companion_tapped(p, nm),
-                                 lv.EVENT.CLICKED, None)
-        self._sync_tab_focus()
-
-    def _companion_tapped(self, pubkey_hex, name):
-        # add to contacts if needed, then open the 1:1 chat
-        m = MeshCoreManager.get_instance()
-        if not m.is_contact(pubkey_hex):
-            ok, err = m.add_contact(pubkey_hex, name)
-            if not ok:
-                print("MeshCore: add_contact failed:", err)
-                return
-        self._open_dm(pubkey_hex, name)
-
-    # --- Contacts tab ------------------------------------------------------- #
-    def _build_dms_tab(self, tab):
-        self.dms_list = self._rows_container(tab)
-
-    def _refresh_dms(self):
-        if self.dms_list is None:
-            return
-        self.dms_list.clean()
-        m = MeshCoreManager.get_instance()
-        if not m.has_identity():
-            self._hint(self.dms_list, "Generate an identity (" + lv.SYMBOL.SETTINGS +
-                       " tab) to use DMs")
-            return
-        contacts = m.get_contacts()
-        if not contacts:
-            self._hint(self.dms_list, "No contacts yet -- add a companion from the "
-                       "Companions tab")
-            return
-        for c in contacts:
-            pub = c.get("pubkey")
-            if not pub:
-                continue
-            name = c.get("name") or ("id " + c.get("id", "??"))
-            self._list_row(self.dms_list, "%s  %s" % (name, c.get("id", "")),
-                           lambda p=pub, nm=name: self._open_dm(p, nm),
-                           lambda p=pub, nm=name: self._ask_delete_contact(p, nm),
-                           badge=m.get_unread(pub))
-        self._sync_tab_focus()
-
-    def _ask_delete_contact(self, pubkey_hex, name):
-        self._confirm("Remove contact %s?\n(this also deletes the chat history)" % name,
-                      lambda: self._do_remove_contact(pubkey_hex), yes="Delete")
-
-    def _do_remove_contact(self, pubkey_hex):
-        MeshCoreManager.get_instance().remove_contact(pubkey_hex)
-        lv.async_call(lambda _: self._refresh_dms(), None)
-
-    def _open_dm(self, pubkey_hex, name):
-        self.startActivity(Intent(activity_class=DMChatActivity,
-                                  extras={"pubkey": pubkey_hex, "name": name}))
-
+    # --- Me tab ------------------------------------------------------------- #
     def _build_me_tab(self, tab):
         tab.set_flex_flow(lv.FLEX_FLOW.COLUMN)
         tab.set_style_pad_all(12, 0)
@@ -589,7 +515,7 @@ class MeshCoreHome(Activity):
         # --- radio service on/off ---
         # Deliberately a BUTTON, not a switch: a focused switch toggles on arrow keys, so just
         # navigating over it flipped the radio. A button only fires on ENTER/tap, and then asks.
-        self.service_btn = _dark(lv.button(tab))
+        self.service_btn = dark(lv.button(tab))
         self.service_btn.set_width(lv.pct(100))
         self.service_btn.add_event_cb(lambda e: self._on_service_button(), lv.EVENT.CLICKED, None)
         self.service_btn_label = lv.label(self.service_btn)
@@ -597,13 +523,9 @@ class MeshCoreHome(Activity):
         self.service_btn_label.set_width(lv.pct(100))
         self._sync_service_button()
 
-        svc_note = lv.label(tab)
-        svc_note.set_text("On = run the LoRa node (receive in the background + send). "
-                          "Off = radio idle. You'll be asked to confirm. Turn off before "
-                          "using the LoRa Chat app.")
-        svc_note.set_long_mode(lv.label.LONG_MODE.WRAP)
-        svc_note.set_width(lv.pct(100))
-        svc_note.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
+        svc_note = label(tab, "On = run the LoRa node (receive in the background + send). "
+                              "Off = radio idle. You'll be asked to confirm. Turn off before "
+                              "using another LoRa app.", lv.font_montserrat_12)
 
         # --- live radio diagnostics (updated by a timer while this screen is open) ---
         diag_box = lv.obj(tab)
@@ -621,51 +543,54 @@ class MeshCoreHome(Activity):
         # the same bus whose traffic patterns this whole release is about.
         self._build_firmware_line(tab)
 
-        self.name_label = lv.label(tab)
-        self.name_label.set_text("Name: " + MeshCoreManager.get_instance().nickname())
-        self.name_label.set_long_mode(lv.label.LONG_MODE.WRAP)
-        self.name_label.set_width(lv.pct(100))
+        button(tab, "Radio settings", self._open_radio_settings)
+        self.radio_label = hint(tab, "")
 
-        name_btn = _dark(lv.button(tab))
-        name_btn.add_event_cb(lambda e: self._prompt_name(), lv.EVENT.CLICKED, None)
-        lv.label(name_btn).set_text("Edit name")
+        self.name_label = label(tab, "Name: " + MeshCoreManager.get_instance().nickname())
+        button(tab, "Edit name", self._prompt_name)
 
         # --- identity ---
-        self.identity_label = lv.label(tab)
-        self.identity_label.set_long_mode(lv.label.LONG_MODE.WRAP)
-        self.identity_label.set_width(lv.pct(100))
+        self.identity_label = label(tab, "")
 
-        self.gen_id_btn = _dark(lv.button(tab))
-        self.gen_id_btn.add_event_cb(lambda e: self._generate_identity(), lv.EVENT.CLICKED, None)
-        lv.label(self.gen_id_btn).set_text("Generate identity (slow)")
+        self.gen_id_btn = button(tab, "Generate identity (slow)", self._generate_identity)
+        self.backup_id_btn = button(tab, "Backup keys to SD", self._backup_identity)
+        self.advert_btn = button(tab, "Advertise now", self._advertise_now)
+        self.share_qr_btn = button(tab, "Share my contact (QR)", self._share_contact)
 
-        self.backup_id_btn = _dark(lv.button(tab))
-        self.backup_id_btn.add_event_cb(lambda e: self._backup_identity(), lv.EVENT.CLICKED, None)
-        lv.label(self.backup_id_btn).set_text("Backup keys to SD")
+        button(tab, "Restart radio", self._restart_radio)
 
-        self.advert_btn = _dark(lv.button(tab))
-        self.advert_btn.add_event_cb(lambda e: self._advertise_now(), lv.EVENT.CLICKED, None)
-        lv.label(self.advert_btn).set_text("Advertise now")
+        button(tab, "Quick messages", self._open_quick_messages)
+        button(tab, "Messaging settings", self._open_message_settings)
+        button(tab, "Notifications & adverts", self._open_notify_settings)
 
-        self.share_qr_btn = _dark(lv.button(tab))
-        self.share_qr_btn.add_event_cb(lambda e: self._share_contact(), lv.EVENT.CLICKED, None)
-        lv.label(self.share_qr_btn).set_text("Share my contact (QR)")
-
-        restart_btn = _dark(lv.button(tab))
-        restart_btn.add_event_cb(lambda e: self._restart_radio(), lv.EVENT.CLICKED, None)
-        lv.label(restart_btn).set_text("Restart radio")
-
-        note = lv.label(tab)
-        note.set_text("Your name is the sender on public # channels. An identity "
-                      "(Ed25519 keypair) is needed to advertise and for DMs.")
-        note.set_long_mode(lv.label.LONG_MODE.WRAP)
-        note.set_width(lv.pct(100))
+        label(tab, "Your name is the sender on public # channels. An identity "
+                   "(Ed25519 keypair) is needed to advertise and for DMs.", lv.font_montserrat_12)
 
         self._refresh_identity()
+        self._refresh_radio()
+
+    def _open_radio_settings(self):
+        self.startActivity(Intent(activity_class=SettingsListActivity, extras={
+            "title": "Radio settings", "items": radio_items()}))
+
+    def _open_message_settings(self):
+        self.startActivity(Intent(activity_class=SettingsListActivity, extras={
+            "title": "Messaging", "items": message_items()}))
+
+    def _open_notify_settings(self):
+        self.startActivity(Intent(activity_class=SettingsListActivity, extras={
+            "title": "Notifications & adverts", "items": notify_items()}))
+
+    def _open_quick_messages(self):
+        self.startActivity(Intent(activity_class=QuickMessagesActivity))
 
     def _refresh_name(self):
         if self.name_label is not None:
             self.name_label.set_text("Name: " + MeshCoreManager.get_instance().nickname())
+
+    def _refresh_radio(self):
+        if self.radio_label is not None:
+            self.radio_label.set_text(MeshCoreManager.get_instance().radio_info()["description"])
 
     def _refresh_identity(self):
         if self.identity_label is None:
@@ -686,13 +611,19 @@ class MeshCoreHome(Activity):
             self.backup_id_btn.add_flag(lv.obj.FLAG.HIDDEN)
             self.advert_btn.add_flag(lv.obj.FLAG.HIDDEN)
             self.share_qr_btn.add_flag(lv.obj.FLAG.HIDDEN)
-            return
         else:
             self.identity_label.set_text("Identity: not generated")
-            self.gen_id_btn.remove_flag(lv.obj.FLAG.HIDDEN)
-            self.backup_id_btn.add_flag(lv.obj.FLAG.HIDDEN)
-            self.advert_btn.add_flag(lv.obj.FLAG.HIDDEN)
-            self.share_qr_btn.add_flag(lv.obj.FLAG.HIDDEN)
+            self._show(self.gen_id_btn, True)
+            self._show(self.backup_id_btn, False)
+            self._show(self.advert_btn, False)
+            self._show(self.share_qr_btn, False)
+
+    @staticmethod
+    def _show(widget, on):
+        if on:
+            widget.remove_flag(lv.obj.FLAG.HIDDEN)
+        else:
+            widget.add_flag(lv.obj.FLAG.HIDDEN)
 
     def _generate_identity(self):
         # keygen is slow (pure-Python) -> run off the UI thread; ignore re-taps while busy
@@ -793,7 +724,8 @@ class MeshCoreHome(Activity):
         else:
             lbl.set_text("Badge firmware: %s  -- UNSUPPORTED, needs %s. Update MicroPythonOS."
                          % (fmt(version), fmt(meshcore_version.MIN_CH32_FW)))
-            lbl.set_style_text_color(lv.color_hex(_BADGE_BG), lv.PART.MAIN)
+            lbl.set_style_text_color(lv.color_hex(RED), lv.PART.MAIN)
+
 
     def _restart_radio(self):
         print("MeshCoreHome: restart radio requested")
@@ -810,8 +742,8 @@ class MeshCoreHome(Activity):
     def _on_service_button(self):
         m = MeshCoreManager.get_instance()
         want = not m.is_service_enabled()
-        self._confirm("Turn the radio service ON?" if want else "Turn the radio service OFF?",
-                      lambda: m.set_service_enabled(want), yes="Yes", no="No")
+        confirm("Turn the radio service ON?" if want else "Turn the radio service OFF?",
+                lambda: m.set_service_enabled(want), yes="Yes", no="No")
 
     # --- live diagnostics --------------------------------------------------- #
     @staticmethod
@@ -835,7 +767,7 @@ class MeshCoreHome(Activity):
             if s["ch32_reset_fails"]:
                 line += ", %d unconfirmed" % s["ch32_reset_fails"]
             lines.append(line + ")")
-        lines.append("Companions %d  Contacts %d" % (s["nodes"], s["contacts"]))
+        lines.append("Discovered %d  Contacts %d" % (s["nodes"], s["contacts"]))
         return "\n".join(lines)
 
     def _diag_tick(self):
@@ -846,7 +778,46 @@ class MeshCoreHome(Activity):
         except Exception as e:
             print("MeshCoreHome: diag tick error:", repr(e))
 
+    # --- MENU: a context menu for the focused row --------------------------- #
+    def _on_menu(self):
+        try:
+            tab = self.tabview.get_tab_active()
+        except Exception:
+            tab = 0
+        key = self._focused
+        m = MeshCoreManager.get_instance()
+        if tab == 0:
+            items = [("Mark all read", self._mark_all_read)]
+            if key and key[0] == "chat":
+                items.insert(0, ("Mark read", lambda k=key[1]: m.clear_unread(k)))
+            menu("Chats", items)
+        elif tab == 1 and key and key[0] == "contact":
+            pub = key[1]
+            on = not m.is_favorite(pub)
+            c = m.get_contact(pub) or {}
+            menu(c.get("name") or "Contact", [
+                ("Chat", lambda: self._open_contact(pub, c.get("type"))),
+                ("Unfavorite" if not on else "Favorite", lambda: self._favorite(pub, on)),
+                ("Remove", lambda: self._ask_delete_contact(pub, c.get("name"))),
+            ])
+        elif tab == 2 and key and key[0] == "channel":
+            name = key[1]
+            items = [("Share (QR)", lambda: self._share_channel(name)),
+                     ("Mark read", lambda: m.clear_unread(name))]
+            if name != "Public":
+                items.append(("Delete", lambda: self._ask_delete_channel(name)))
+            menu(name, items)
+        else:
+            from mpos.ui import topmenu
+            topmenu.toggle_drawer()      # nothing of ours to offer: the system menu after all
+
     # --- lifecycle ---------------------------------------------------------- #
+    def _refresh_all(self):
+        self._refresh_chats()
+        self._refresh_contacts()
+        self._refresh_channels()
+        self._refresh_radio()
+
     def onResume(self, screen):
         super().onResume(screen)
         self.manager = MeshCoreManager.get_instance()
@@ -857,18 +828,20 @@ class MeshCoreHome(Activity):
             print("MeshCoreHome: service enabled, starting manager")
             self.manager.start()
         self.manager.ensure_identity()   # first start (radio off too): mint a key + a name
-        self._refresh_channels()
-        self._refresh_nodes()
-        self._refresh_dms()
+        self._refresh_all()
+        self._refresh_identity()
         self._sub = lambda ev, data: self._on_event(ev, data)
         self.manager.add_subscriber(self._sub)
         # live radio diagnostics on the Me tab, refreshed while this screen is foreground
         self._diag_tick()
         if self._diag_timer is None:
             self._diag_timer = lv.timer_create(lambda t: self._diag_tick(), 2000, None)
+        # MENU is ours while this screen is in front: it opens a menu for the focused row.
+        InputManager.set_drawer_open_disabled(True, cb=self._on_menu)
 
     def onPause(self, screen):
         super().onPause(screen)
+        InputManager.set_drawer_open_disabled(False)    # hand MENU back to the system
         if self.manager is not None and self._sub is not None:
             self.manager.remove_subscriber(self._sub)
             self._sub = None
@@ -881,263 +854,549 @@ class MeshCoreHome(Activity):
 
     def _on_event(self, event, data):
         # runs on the manager's worker thread -> marshal to the UI only if still foreground
+        ui = self.update_ui_threadsafe_if_foreground
         if event == "node":
-            self.update_ui_threadsafe_if_foreground(lambda: (self._refresh_nodes(), self._refresh_dms()))
-        elif event == "channels":
-            self.update_ui_threadsafe_if_foreground(self._refresh_channels)
+            ui(self._refresh_contacts)
+        elif event in ("contacts", "dm", "unread", "channels", "message"):
+            ui(self._refresh_all)
         elif event == "identity":
-            self.update_ui_threadsafe_if_foreground(
-                lambda: (self._refresh_identity(), self._refresh_name(), self._refresh_dms()))
+            ui(lambda: (self._refresh_identity(), self._refresh_name(), self._refresh_all()))
         elif event == "nickname":
-            self.update_ui_threadsafe_if_foreground(self._refresh_name)
-        elif event == "contacts":
-            self.update_ui_threadsafe_if_foreground(lambda: (self._refresh_nodes(), self._refresh_dms()))
-        elif event == "dm":
-            self.update_ui_threadsafe_if_foreground(self._refresh_dms)
-        elif event == "message":      # channel message -> unread badge may have changed
-            self.update_ui_threadsafe_if_foreground(self._refresh_channels)
-        elif event == "unread":       # a chat was read -> clear its badge
-            self.update_ui_threadsafe_if_foreground(
-                lambda: (self._refresh_channels(), self._refresh_dms()))
+            ui(lambda: (self._refresh_name(), self._refresh_all()))
+        elif event == "settings":
+            ui(self._refresh_radio)
         elif event == "service":
-            self.update_ui_threadsafe_if_foreground(lambda: self._sync_service_button(data))
+            ui(lambda: self._sync_service_button(data))
 
 
-class ChannelChatActivity(Activity):
+# --------------------------------------------------------------------------- #
+# Settings: a list of rows, each one edited with the OS's InputActivity
+# --------------------------------------------------------------------------- #
+class SettingsListActivity(Activity):
+    """A list of settings rows.
+
+    Intent extras: "title" and "items". An item is a dict:
+      title                 text of the row
+      name                  the setting's key, or ("group", "field") for one field of a dict
+      ui                    "dropdown", "radiobuttons", "slider" or "textarea"
+      options               [(label, value)] for dropdown / radiobuttons
+      min, max              for slider
+      note, help            shown while editing / under the row
+      get(), on_save(value) optional: read the value, and store it (returns (ok, err))
+      readonly              a row that only shows a value
+    Every change goes through MeshCoreManager.set_setting(), which validates it and applies
+    it (a radio setting re-tunes the radio)."""
 
     def __init__(self):
         super().__init__()
-        self.channel = "Public"
-        self.manager = None
-        self.messages = None
-        self.msg_area = None
-        self.input_textarea = None
-        self._read_count = 0        # messages already read when this chat was opened
-        self._scroll_pending = False
-        self._sub = None
+        self.items = []
+        self.list = None
+        self.pending = None            # the item being edited
 
     def onCreate(self):
         intent = self.getIntent()
-        if intent is not None and intent.extras:
-            self.channel = intent.extras.get("channel", "Public")
-
-        main_content = lv.obj()
-        main_content.set_flex_flow(lv.FLEX_FLOW.COLUMN)
-        main_content.set_style_pad_gap(8, 0)
-
-        title = lv.label(main_content)
-        title.set_text(self.channel)        # the name already carries its own "#", if any
-        title.set_style_text_font(lv.font_montserrat_16, lv.PART.MAIN)
-
-        # scrollable message area
-        msg_area = lv.obj(main_content)
-        msg_area.set_width(lv.pct(100))
-        msg_area.set_flex_grow(1)
-        self.msg_area = msg_area
-        self.messages = lv.label(msg_area)
-        self.messages.set_text("No messages yet.")
-        self.messages.set_long_mode(lv.label.LONG_MODE.WRAP)
-        self.messages.set_style_text_font(_load_narrow_font(), 0)
-        self.messages.set_width(lv.pct(100))
-
-        self.input_textarea = lv.textarea(main_content)
-        self.input_textarea.set_placeholder_text("Message %s..." % self.channel)
-        self.input_textarea.set_one_line(True)
-        self.input_textarea.set_width(lv.pct(100))
-
-        self.keyboard = MposKeyboard(main_content)
-        self.keyboard.set_textarea(self.input_textarea)
-        self.keyboard.add_flag(lv.obj.FLAG.HIDDEN)
-
-        send_button = _dark(lv.button(main_content))
-        send_button.add_event_cb(self._send, lv.EVENT.CLICKED, None)
-        lv.label(send_button).set_text("Send")
-
-        self.setContentView(main_content)
-
-    @staticmethod
-    def _fmt(m):
-        if m.get("incoming"):
-            return "%s: %s" % (m.get("sender", "?"), m.get("text", ""))
-        return "me: %s%s" % (m.get("text", ""), _send_mark(m, "confirmed"))
-
-    def _render(self):
-        mgr = MeshCoreManager.get_instance()
-        mgr.clear_unread(self.channel)      # showing the messages == reading them
-        msgs = mgr.get_messages(self.channel)
-        if not msgs:
-            text, divider = "No messages yet.", -1
-        else:
-            text, divider = _chat_text(msgs, self._read_count, self._fmt)
-        scroll = self._scroll_pending       # only jump to the divider on entry, then leave it
-        self._scroll_pending = False
-        # marshal to the UI thread + skip if the chat is no longer foreground
-        self.update_ui_threadsafe_if_foreground(
-            lambda: _show_chat(self.messages, self.msg_area, text, divider, scroll))
-
-    def _send(self, event):
-        if self.input_textarea is None:
-            return
-        text = self.input_textarea.get_text()
-        if not text:
-            return
-        self.input_textarea.set_text("")
-        MeshCoreManager.get_instance().send_group_text(self.channel, text)
+        extras = (intent.extras if intent is not None else {}) or {}
+        self.items = list(extras.get("items") or [])
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        label(col, extras.get("title") or "Settings", lv.font_montserrat_16)
+        self.list = rows_container(col)
+        self._fill()
+        self.setContentView(col)
 
     def onResume(self, screen):
         super().onResume(screen)
-        self.manager = MeshCoreManager.get_instance()
-        if self.manager.is_service_enabled() and not self.manager.is_running():
-            self.manager.start()
-        # freeze the read/unread boundary now, before _render() clears the unread count
-        unread = self.manager.get_unread(self.channel)
-        self._read_count = max(0, len(self.manager.get_messages(self.channel)) - unread)
-        self._scroll_pending = True
-        self._render()
-        self._sub = lambda ev, data: self._on_event(ev, data)
-        self.manager.add_subscriber(self._sub)
+        # A dialog from a failed save, or a value changed elsewhere: show what is true now.
+        self._fill()
 
-    def onPause(self, screen):
-        super().onPause(screen)
-        if self.manager is not None and self._sub is not None:
-            self.manager.remove_subscriber(self._sub)
-            self._sub = None
+    @staticmethod
+    def _typed(item, raw):
+        """The option's own value for what InputActivity returned (it returns strings)."""
+        for _lbl, value in item.get("options", ()):
+            if str(value) == str(raw):
+                return value
+        try:
+            if item.get("ui") == "slider" or item.get("cast") == "int":
+                return int(float(raw))
+            if item.get("cast") == "float":
+                return float(raw)
+        except (TypeError, ValueError):
+            return raw
+        return raw
 
-    def _on_event(self, event, data):
-        if event == "message" and data and data[0] == self.channel:
-            self._render()   # _render marshals to the UI thread + foreground-guards itself
+    def _value(self, item):
+        if item.get("get"):
+            return item["get"]()
+        m = MeshCoreManager.get_instance()
+        if "group" in item:
+            return (m.get_setting(item["group"]) or {}).get(item["field"])
+        return m.get_setting(item["name"])
+
+    def _shown(self, item):
+        v = self._value(item)
+        for lbl, value in item.get("options", ()):
+            if str(value) == str(v):
+                return lbl
+        return "" if v is None else str(v)
+
+    def _fill(self):
+        self.list.clean()
+        for item in self.items:
+            sub = self._shown(item)
+            if item.get("help"):
+                sub = (sub + "  " if sub else "") + item["help"]
+            list_row(self.list, item["title"], None if item.get("readonly") else
+                     (lambda it=item: self._edit(it)), sub=sub or None)
+
+    def _edit(self, item):
+        self.pending = item
+        setting = {"key": item.get("name") or item.get("field") or "", "title": item["title"],
+                   "ui": item.get("ui", "textarea"), "note": item.get("note", "")}
+        if item.get("ui") in ("dropdown", "radiobuttons"):
+            setting["ui_options"] = [(lbl, str(value)) for lbl, value in item["options"]]
+        if item.get("ui") == "slider":
+            setting["min"] = item.get("min", 0)
+            setting["max"] = item.get("max", 100)
+        if item.get("ui") == "textarea":
+            setting["placeholder"] = item.get("placeholder", "")
+        cur = self._value(item)
+        self.startActivityForResult(
+            Intent(activity_class=InputActivity,
+                   extras={"setting": setting, "value": "" if cur is None else str(cur)}),
+            self._on_result)
+
+    def _on_result(self, result):
+        item = self.pending
+        if item is None or not result or not result.get("result_code"):
+            return
+        self.pending = None
+        value = self._typed(item, result.get("data", {}).get("value"))
+        lv.async_call(lambda _: self._save(item, value), None)
+
+    def _save(self, item, value):
+        m = MeshCoreManager.get_instance()
+        try:
+            if item.get("on_save"):
+                ok, err = item["on_save"](value)
+            elif "group" in item:
+                data = dict(m.get_setting(item["group"]) or {})
+                data[item["field"]] = value
+                ok, err = m.set_setting(item["group"], data)
+            else:
+                ok, err = m.set_setting(item["name"], value)
+        except Exception as e:
+            ok, err = False, str(e)
+        if not ok:
+            notice(err or "Could not save that")
+        self._fill()
 
 
-class DMChatActivity(Activity):
-    """1:1 encrypted chat with a single contact (identified by its public key)."""
+def radio_items():
+    """The rows of "Radio settings" (F-RD-1): a MeshCore preset, or your own values."""
+    m = MeshCoreManager.get_instance()
+    titles = meshcore_presets.preset_titles()
+
+    def use_now():
+        return "custom" if m.get_setting("preset") is None else "preset"
+
+    def set_use(value):
+        if value == "custom":
+            # start the custom values from what is in use now, so nothing silently changes
+            ok, err = m.set_setting("custom_radio", m.radio())
+            if not ok:
+                return (ok, err)
+            return m.set_setting("preset", None)
+        title = m.get_setting("preset") or meshcore_presets.DEFAULT_PRESET
+        return m.set_setting("preset", title)        # the custom values are kept for later
+
+    custom = {"group": "custom_radio"}
+    return [
+        {"title": "In use now", "readonly": True, "get": lambda: m.radio_info()["description"],
+         "help": "match your local mesh"},
+        {"title": "Use", "ui": "radiobuttons", "get": use_now, "on_save": set_use,
+         "options": [("A MeshCore preset", "preset"), ("My own values", "custom")]},
+        {"title": "Preset", "name": "preset", "ui": "dropdown",
+         "options": [(t, t) for t in titles], "help": "what nearby nodes use",
+         "note": "Pick the preset your local mesh uses. Everyone has to be on the same one."},
+        dict(custom, title="Frequency", field="freq", ui="textarea", cast="float",
+             note="In MHz, e.g. 869.618. Must stay inside the band you may use."),
+        dict(custom, title="Bandwidth", field="bw", ui="dropdown",
+             options=[("%s kHz" % b, b) for b in meshcore_presets.BANDWIDTHS]),
+        dict(custom, title="Spreading factor", field="sf", ui="dropdown",
+             options=[("SF%d" % sf, sf) for sf in range(meshcore_presets.SF_MIN,
+                                                        meshcore_presets.SF_MAX + 1)]),
+        dict(custom, title="Coding rate", field="cr", ui="dropdown",
+             options=[("4/%d" % cr, cr) for cr in range(meshcore_presets.CR_MIN,
+                                                        meshcore_presets.CR_MAX + 1)]),
+        {"title": "Transmit power", "name": "tx_power", "ui": "slider", "min": 0, "max": 22,
+         "help": "dBm"},
+    ]
+
+
+def message_items():
+    """The rows of "Messaging" (F-DM-2, F-DT-3)."""
+    return [
+        {"title": "DM attempts", "name": "dm_attempts", "ui": "slider", "min": 1, "max": 4,
+         "help": "per route",
+         "note": "How often a direct message is sent before the route is given up on. With a "
+                 "route it is tried this often directly, then as often again flooded."},
+        {"title": "Retry after", "name": "retry_after_s", "ui": "slider", "min": 5, "max": 120,
+         "help": "seconds",
+         "note": "How long to wait for a delivery confirmation before a message is sent again."},
+        {"title": "Messages kept", "name": "max_messages", "ui": "slider", "min": 20, "max": 500,
+         "help": "per chat",
+         "note": "Older messages are dropped when a chat grows beyond this."},
+    ]
+
+
+def notify_items():
+    """The rows of "Notifications & adverts" (F-NT-1, F-ID-2)."""
+    return [
+        {"title": "LED flash", "name": "led_notify", "ui": "radiobuttons",
+         "options": [("On", True), ("Off", False)],
+         "help": "new message",
+         "note": "Light the badge's LEDs for a few seconds when a message arrives while the "
+                 "app is not in front: green for a DM, blue for a channel."},
+        {"title": "Advertise automatically", "name": "auto_advert_h", "ui": "dropdown",
+         "options": [("Off", 0), ("Every 3 hours", 3), ("Every 6 hours", 6),
+                     ("Every 12 hours", 12), ("Once a day", 24)],
+         "note": "Let other nodes find this badge without tapping Advertise now. Each one is a "
+                 "flood, so it is never more often than every 3 hours."},
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# Quick messages
+# --------------------------------------------------------------------------- #
+class QuickPickActivity(Activity):
+    """The quick messages, one button each: pick one and it is put in your message, ready to
+    send with A (F-UX-2)."""
 
     def __init__(self):
         super().__init__()
-        self.pubkey = None
-        self.name = None
+        self.list = None
+
+    def onCreate(self):
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        bar = hrow(col)
+        t = label(bar, "Quick message", lv.font_montserrat_16, None, 0, False)
+        t.set_flex_grow(1)
+        button(bar, "Edit list", self._edit, width=80)
+        hint(col, "Pick one: it goes into your message, then A sends it.")
+        self.list = rows_container(col)
+        self.setContentView(col)
+
+    def onResume(self, screen):
+        super().onResume(screen)
+        self._fill()
+
+    def _fill(self):
+        self.list.clean()
+        items = MeshCoreManager.get_instance().get_quick_messages()
+        if not items:
+            hint(self.list, "The list is empty. Edit list adds messages.")
+        for text in items:
+            button(self.list, text, lambda t=text: self._pick(t))
+
+    def _pick(self, text):
+        self.setResult(True, {"text": text})
+        self.finish()
+
+    def _edit(self):
+        self.startActivity(Intent(activity_class=QuickMessagesActivity))
+
+
+class QuickMessagesActivity(Activity):
+    """Edit the quick messages: a row per message (change it, or throw it away), plus Add."""
+
+    def __init__(self):
+        super().__init__()
+        self.list = None
+        self.add_btn = None
+        self._cb = None            # what to do with the text InputActivity returns
+
+    def onCreate(self):
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        label(col, "Quick messages", lv.font_montserrat_16)
+        hint(col, "Up to %d. In a chat, Quick puts one in your message with a single press."
+             % meshcore_settings.MAX_QUICK_MESSAGES)
+        self.list = rows_container(col)
+        self.add_btn = button(col, lv.SYMBOL.PLUS + " Add", self._add)
+        self._fill()
+        self.setContentView(col)
+
+    def _items(self):
+        return MeshCoreManager.get_instance().get_quick_messages()
+
+    def _fill(self):
+        self.list.clean()
+        items = self._items()
+        for text in items:
+            list_row(self.list, text, lambda t=text: self._change(t),
+                     buttons=[(lv.SYMBOL.TRASH, RED, lambda t=text: self._remove(t))])
+        if len(items) >= meshcore_settings.MAX_QUICK_MESSAGES:
+            self.add_btn.add_flag(lv.obj.FLAG.HIDDEN)
+        else:
+            self.add_btn.remove_flag(lv.obj.FLAG.HIDDEN)
+
+    def _ask(self, title, value, cb):
+        self._cb = cb
+        setting = {"key": "quick", "title": title, "ui": "textarea", "value": value}
+        self.startActivityForResult(
+            Intent(activity_class=InputActivity, extras={"setting": setting, "value": value}),
+            self._on_result)
+
+    def _on_result(self, result):
+        cb = self._cb
+        self._cb = None
+        if cb is None or not result or not result.get("result_code"):
+            return
+        text = (result.get("data", {}).get("value") or "").strip()
+        if text:
+            lv.async_call(lambda _: self._save(cb(text)), None)
+
+    def _save(self, items):
+        ok, err = MeshCoreManager.get_instance().set_quick_messages(items)
+        if not ok:
+            notice(err or "Could not save that")
+        self._fill()
+
+    def _change(self, old):
+        self._ask("Edit quick message", old,
+                  lambda new, old=old: [new if t == old else t for t in self._items()])
+
+    def _add(self):
+        self._ask("New quick message", "", lambda new: self._items() + [new])
+
+    def _remove(self, old):
+        self._save([t for t in self._items() if t != old])
+
+
+# --------------------------------------------------------------------------- #
+# Chat: one conversation (a channel, or a DM with a contact)
+# --------------------------------------------------------------------------- #
+class ChatActivity(Activity):
+    """A conversation: messages, an input line, and Quick / Keyboard / Send.
+
+    The same screen serves channels and DMs; the subclasses say which (is_dm) and thereby
+    which messages are shown and what counts as delivery."""
+
+    is_dm = False
+
+    def __init__(self):
+        super().__init__()
+        self.key = None            # channel name, or the contact's public key
+        self.title = ""
         self.manager = None
         self.messages = None
         self.msg_area = None
+        self.input_ta = None
+        self.counter = None
+        self.send_btn = None
+        self.keyboard = None
         self._read_count = 0        # messages already read when this chat was opened
         self._scroll_pending = False
-        self.input_textarea = None
-        self.status = None
         self._sub = None
 
     def onCreate(self):
         intent = self.getIntent()
-        if intent is not None and intent.extras:
-            self.pubkey = intent.extras.get("pubkey")
-            self.name = intent.extras.get("name")
-        if not self.name and self.pubkey:
-            m = MeshCoreManager.get_instance()
-            entry = m.get_contact(self.pubkey) or m.get_node(self.pubkey)
-            self.name = (entry or {}).get("name") or self.pubkey[:2]
+        extras = (intent.extras if intent is not None else {}) or {}
+        m = MeshCoreManager.get_instance()
+        if self.is_dm:
+            self.key = extras.get("pubkey")
+            self.title = extras.get("name") or ""
+            if self.key and not self.title:
+                entry = m.get_contact(self.key) or m.get_node(self.key) or {}
+                self.title = entry.get("name") or self.key[:2]
+        else:
+            self.key = extras.get("channel", "Public")
+            self.title = self.key
 
-        main_content = lv.obj()
-        main_content.set_flex_flow(lv.FLEX_FLOW.COLUMN)
-        main_content.set_style_pad_gap(8, 0)
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
 
-        title = lv.label(main_content)
-        title.set_text(lv.SYMBOL.CALL + " " + (self.name or "DM"))
-        title.set_style_text_font(lv.font_montserrat_16, lv.PART.MAIN)
+        head = hrow(col)
+        t = label(head, self.title, lv.font_montserrat_16, None, 0, False)
+        t.set_flex_grow(1)
+        self.counter = label(head, "", lv.font_montserrat_14, GREY, 0, False)
 
-        msg_area = lv.obj(main_content)
+        msg_area = lv.obj(col)
         msg_area.set_width(lv.pct(100))
         msg_area.set_flex_grow(1)
         self.msg_area = msg_area
-        self.messages = lv.label(msg_area)
-        self.messages.set_text("No messages yet.")
-        self.messages.set_long_mode(lv.label.LONG_MODE.WRAP)
-        self.messages.set_style_text_font(_load_narrow_font(), 0)
-        self.messages.set_width(lv.pct(100))
+        self.messages = label(msg_area, "No messages yet.", narrow_font(), None, 100)
 
-        self.input_textarea = lv.textarea(main_content)
-        self.input_textarea.set_placeholder_text("Message %s..." % (self.name or ""))
-        self.input_textarea.set_one_line(True)
-        self.input_textarea.set_width(lv.pct(100))
+        self.input_ta = lv.textarea(col)
+        self.input_ta.set_placeholder_text("Message %s..." % self.title)
+        self.input_ta.set_one_line(True)
+        self.input_ta.set_width(lv.pct(100))
+        self.input_ta.set_max_length(MAX_TEXT_LEN)     # the counter shows how much is left
+        self.input_ta.add_event_cb(lambda e: self._update_counter(), lv.EVENT.VALUE_CHANGED, None)
 
-        self.keyboard = MposKeyboard(main_content)
-        self.keyboard.set_textarea(self.input_textarea)
+        self.keyboard = MposKeyboard(col)
+        self.keyboard.set_textarea(self.input_ta)
         self.keyboard.add_flag(lv.obj.FLAG.HIDDEN)
 
-        send_button = _dark(lv.button(main_content))
-        send_button.add_event_cb(self._send, lv.EVENT.CLICKED, None)
-        lv.label(send_button).set_text("Send")
+        bar = hrow(col)
+        button(bar, "Quick", self._pick_quick, grow=1)
+        button(bar, "Keyboard", self._toggle_keyboard, grow=1)
+        self.send_btn = button(bar, "Send", self._send, grow=1, color=ACCENT)
 
-        self.status = lv.label(main_content)
-        self.status.set_text("")
-        self.status.set_long_mode(lv.label.LONG_MODE.WRAP)
-        self.status.set_width(lv.pct(100))
+        self.setContentView(col)
 
-        self.setContentView(main_content)
-
-    @staticmethod
-    def _fmt(m):
+    # --- rendering ---------------------------------------------------------- #
+    def _fmt(self, m):
         if m.get("incoming"):
             return "%s: %s" % (m.get("sender", "?"), m.get("text", ""))
-        return "me: %s%s" % (m.get("text", ""), _send_mark(m, "delivered"))
+        return "me: %s%s" % (m.get("text", ""), send_mark(m, "delivered" if self.is_dm else "confirmed"))
+
+    def _messages(self):
+        m = MeshCoreManager.get_instance()
+        return m.get_dm_messages(self.key) if self.is_dm else m.get_messages(self.key)
 
     def _render(self):
         mgr = MeshCoreManager.get_instance()
-        mgr.clear_unread(self.pubkey)       # showing the messages == reading them
-        msgs = mgr.get_dm_messages(self.pubkey)
+        mgr.clear_unread(self.key)       # showing the messages == reading them
+        msgs = self._messages()
         if not msgs:
             text, divider = "No messages yet.", -1
         else:
-            text, divider = _chat_text(msgs, self._read_count, self._fmt)
+            text, divider = chat_text(msgs, self._read_count, self._fmt)
         scroll = self._scroll_pending       # only jump to the divider on entry, then leave it
         self._scroll_pending = False
         # marshal to the UI thread + skip if the chat is no longer foreground
         self.update_ui_threadsafe_if_foreground(
-            lambda: _show_chat(self.messages, self.msg_area, text, divider, scroll))
+            lambda: show_chat(self.messages, self.msg_area, text, divider, scroll))
 
-    def _send(self, event):
-        if self.input_textarea is None or not self.pubkey:
+    def _update_counter(self):
+        if self.counter is None or self.input_ta is None:
             return
-        text = self.input_textarea.get_text()
+        n = len(self.input_ta.get_text() or "")
+        self.counter.set_text("%d/%d" % (n, MAX_TEXT_LEN))
+        self.counter.set_style_text_color(lv.color_hex(RED if n >= MAX_TEXT_LEN else GREY), 0)
+
+    # --- keyboard ----------------------------------------------------------- #
+    def _keyboard_shown(self):
+        try:
+            return not self.keyboard.has_flag(lv.obj.FLAG.HIDDEN)
+        except Exception:
+            return False
+
+    def _toggle_keyboard(self):
+        if self._keyboard_shown():
+            self.keyboard.hide_keyboard()
+        else:
+            self.keyboard.show_keyboard()
+
+    def onBackPressed(self, screen):
+        """X closes the keyboard first; only when it is already closed does X leave the chat.
+        Otherwise a joystick user would leave the chat just to put the keyboard away."""
+        if self._keyboard_shown():
+            self.keyboard.hide_keyboard()
+            refocus(self.send_btn)
+            return True
+        return False
+
+    # --- quick messages ----------------------------------------------------- #
+    def _pick_quick(self):
+        self.startActivityForResult(Intent(activity_class=QuickPickActivity), self._on_quick)
+
+    def _on_quick(self, result):
+        if not result or not result.get("result_code"):
+            return
+        text = result.get("data", {}).get("text") or ""
+        lv.async_call(lambda _: self._apply_quick(text), None)
+
+    def _apply_quick(self, text):
+        self.input_ta.set_text(text[:MAX_TEXT_LEN])
+        self._update_counter()
+        self.keyboard.hide_keyboard()
+        refocus(self.send_btn)           # one A away from sending
+
+    # --- sending ------------------------------------------------------------ #
+    def _send(self):
+        if self.input_ta is None or not self.key:
+            return
+        text = self.input_ta.get_text()
         if not text:
             return
-        self.input_textarea.set_text("")
-        # send_dm may derive the X25519 secret (~0.6s) if it isn't precomputed yet, so run it
-        # off the UI thread to avoid a freeze; the message + delivery tick update via the "dm" event.
-        try:
-            import _thread
-            from mpos import TaskManager
-            _thread.stack_size(TaskManager.good_stack_size())
-            _thread.start_new_thread(self._send_thread, (text,))
-        except Exception:
-            self._send_thread(text)
+        err = check_text(text) or MeshCoreManager.get_instance().send_problem()
+        if err:
+            notice("Could not send: " + err)     # the text stays in the input
+            return
+        self.input_ta.set_text("")
+        self._update_counter()
+        self.keyboard.hide_keyboard()
+        if self.is_dm:
+            # send_dm may derive the X25519 secret (~0.6s) if it isn't precomputed yet, so run
+            # it off the UI thread to avoid a freeze; the message + delivery tick update via
+            # the "dm" event.
+            try:
+                import _thread
+                from mpos import TaskManager
+                _thread.stack_size(TaskManager.good_stack_size())
+                _thread.start_new_thread(self._send_thread, (text,))
+            except Exception:
+                self._send_thread(text)
+        else:
+            MeshCoreManager.get_instance().send_group_text(self.key, text)
 
     def _send_thread(self, text):
-        ok, err = MeshCoreManager.get_instance().send_dm(self.pubkey, text)
-        msg = ("Send failed: %s" % err) if not ok else ""
-        self.update_ui_threadsafe_if_foreground(lambda: self.status.set_text(msg))
+        ok, err = MeshCoreManager.get_instance().send_dm(self.key, text)
+        if not ok:
+            self.update_ui_threadsafe_if_foreground(lambda: notice(err or "Could not send"))
 
+    # --- lifecycle ---------------------------------------------------------- #
     def onResume(self, screen):
         super().onResume(screen)
         self.manager = MeshCoreManager.get_instance()
         if self.manager.is_service_enabled() and not self.manager.is_running():
             self.manager.start()
         # freeze the read/unread boundary now, before _render() clears the unread count
-        unread = self.manager.get_unread(self.pubkey)
-        self._read_count = max(0, len(self.manager.get_dm_messages(self.pubkey)) - unread)
+        unread = self.manager.get_unread(self.key)
+        self._read_count = max(0, len(self._messages()) - unread)
         self._scroll_pending = True
         self._render()
         self._sub = lambda ev, data: self._on_event(ev, data)
         self.manager.add_subscriber(self._sub)
+        # MENU has no system use inside a chat: it shows or hides the keyboard.
+        InputManager.set_drawer_open_disabled(True, cb=self._toggle_keyboard)
 
     def onPause(self, screen):
         super().onPause(screen)
+        InputManager.set_drawer_open_disabled(False)
         if self.manager is not None and self._sub is not None:
             self.manager.remove_subscriber(self._sub)
             self._sub = None
 
     def _on_event(self, event, data):
-        if event == "dm" and data and data[0] == self.pubkey:
+        if (event in ("dm", "message", "unread") and data and data[0] == self.key):
             self._render()   # _render marshals to the UI thread + foreground-guards itself
 
 
+class ChannelChatActivity(ChatActivity):
+    """A public #channel or a private channel."""
+    is_dm = False
+
+
+class DMChatActivity(ChatActivity):
+    """1:1 encrypted chat with a single contact (identified by its public key)."""
+    is_dm = True
+
+
+# --------------------------------------------------------------------------- #
+# Add a channel, share as QR
+# --------------------------------------------------------------------------- #
 class AddChannelActivity(Activity):
     """Add a channel: a name, and a key you only fill in for a private one.
 
@@ -1146,9 +1405,12 @@ class AddChannelActivity(Activity):
       name only          -> a public "#name" channel. Nothing to exchange: the key is
                             derived from the name (sha256("#name")), so everyone who types
                             the same name lands on the same channel. This is #fri3dcamp.
-      name + a key       -> a private channel. The key is a shared 128-bit secret in base64
-                            that has to be passed around out of band; the name is just a
-                            label and says nothing about the key.
+      name + a key       -> a private channel. The key is a shared 128-bit secret that has
+                            to be passed around out of band; the name is just a label and
+                            says nothing about the key. "Generate key" makes a fresh one:
+                            share the channel afterwards from its QR button.
+      a link             -> a meshcore://channel/add link (from a QR code or another badge)
+                            pasted in either field joins the channel it names.
 
     Returns {"name": ..., "key": ...} -- an empty key means "public #channel".
     """
@@ -1165,49 +1427,27 @@ class AddChannelActivity(Activity):
         screen.set_style_pad_all(8, 0)
         screen.set_style_pad_gap(4, 0)
 
-        title = lv.label(screen)
-        title.set_text("New channel")
-        title.set_style_text_font(lv.font_montserrat_16, lv.PART.MAIN)
+        label(screen, "New channel", lv.font_montserrat_16)
 
         self.name_ta = self._field(screen, "Name", "fri3dcamp")
         self.key_ta = self._field(screen, "Key (private channels only)",
                                   "leave empty for a public #channel")
 
-        note = lv.label(screen)
-        note.set_text("No key = a public #channel: the key comes from the name, so anyone "
-                      "who knows the name can join. A key (base64) makes it private.")
-        note.set_long_mode(lv.label.LONG_MODE.WRAP)
-        note.set_width(lv.pct(100))
-        note.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
+        bar = hrow(screen)
+        gen = button(bar, "Generate key", self._generate, grow=1)
+        add = button(bar, lv.SYMBOL.OK + " Add", self._add, grow=1)
+        cancel = button(bar, "Cancel", self._cancel, grow=1)
 
-        row = lv.obj(screen)
-        row.set_width(lv.pct(100))
-        row.set_height(lv.SIZE_CONTENT)
-        row.set_flex_flow(lv.FLEX_FLOW.ROW)
-        row.set_style_pad_all(0, 0)
-        row.set_style_pad_gap(8, 0)
-        row.set_style_border_width(0, 0)
-        row.set_style_bg_opa(lv.OPA.TRANSP, 0)
-
-        add = _dark(lv.button(row))
-        add.set_flex_grow(1)
-        add.add_event_cb(lambda e: self._add(), lv.EVENT.CLICKED, None)
-        lv.label(add).set_text(lv.SYMBOL.OK + " Add")
-
-        cancel = _dark(lv.button(row))     # a normal button: the framework's own Cancel is
-        cancel.set_flex_grow(1)            # drawn at 70% opacity and reads as disabled
-        cancel.add_event_cb(lambda e: self._cancel(), lv.EVENT.CLICKED, None)
-        lv.label(cancel).set_text("Cancel")
+        hint(screen, "No key = a public #channel: anyone who knows the name can join. "
+                     "A key (or a meshcore:// link) makes it private.")
 
         self.keyboard = MposKeyboard(screen)
         self.keyboard.set_textarea(self.name_ta)
 
         self.setContentView(screen)
 
-    def _field(self, parent, label, placeholder):
-        lbl = lv.label(parent)
-        lbl.set_text(label)
-        lbl.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
+    def _field(self, parent, lbl, placeholder):
+        label(parent, lbl, lv.font_montserrat_12)
         ta = lv.textarea(parent)
         ta.set_one_line(True)
         ta.set_width(lv.pct(100))
@@ -1223,12 +1463,16 @@ class AddChannelActivity(Activity):
         except Exception as e:
             print("AddChannel: keyboard retarget failed:", repr(e))
 
+    def _generate(self):
+        key = MeshCoreManager.get_instance().create_key()
+        if key:
+            self.key_ta.set_text(key)
+        else:
+            notice("Could not generate a key")
+
     def _add(self):
         name = (self.name_ta.get_text() or "").strip()
         key = (self.key_ta.get_text() or "").strip()
-        if not name:
-            self._cancel()
-            return
         self.setResult(True, {"name": name, "key": key})
         self.finish()
 
@@ -1261,9 +1505,7 @@ class ShareQRActivity(Activity):
         screen.set_scrollbar_mode(lv.SCROLLBAR_MODE.ACTIVE)
         screen.add_event_cb(lambda e: self.finish(), lv.EVENT.CLICKED, None)
 
-        title_lbl = lv.label(screen)
-        title_lbl.set_text(title)
-        title_lbl.set_style_text_font(lv.font_montserrat_16, lv.PART.MAIN)
+        label(screen, title, lv.font_montserrat_16)
 
         qr_size = round(DisplayMetrics.min_dimension() * 0.6)
         qr = lv.qrcode(screen)
@@ -1273,19 +1515,15 @@ class ShareQRActivity(Activity):
         qr.set_style_border_width(6, 0)
         qr.update(uri, len(uri))
 
-        note_lbl = lv.label(screen)
-        note_lbl.set_text(note)
-        note_lbl.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
-        note_lbl.set_long_mode(lv.label.LONG_MODE.WRAP)
-        note_lbl.set_width(lv.pct(100))
-        note_lbl.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.PART.MAIN)
+        lbl = label(screen, note, lv.font_montserrat_12)
+        lbl.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.PART.MAIN)
 
         self.setContentView(screen)
 
     def _error(self, text):
         screen = lv.obj()
         screen.add_event_cb(lambda e: self.finish(), lv.EVENT.CLICKED, None)
-        label = lv.label(screen)
-        label.set_text(text)
-        label.center()
+        lbl = lv.label(screen)
+        lbl.set_text(text)
+        lbl.center()
         self.setContentView(screen)

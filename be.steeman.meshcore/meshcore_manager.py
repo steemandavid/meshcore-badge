@@ -29,7 +29,7 @@ from meshcore_packet import (MeshCorePacket, make_header, encode_path_len,
                              PAYLOAD_TYPE_ACK)
 from meshcore_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
 from meshcore_advert import (parse_advert, build_advert_appdata, advert_signed_message,
-                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_NAMES,
+                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES,
                              contact_share_uri, channel_share_uri, parse_channel_uri,
                              normalize_channel_key)
 # Import siblings at module load (while the app dir is on sys.path) and reference them by
@@ -307,6 +307,24 @@ class MeshCoreManager:
         return {"preset": title, "custom": title is None,
                 "description": meshcore_presets.describe(r), "power": r.get("power")}
 
+    def radio(self):
+        """The radio parameters in use as a dict {"freq", "sf", "bw", "cr", "power"}."""
+        return self._settings.radio()
+
+    def send_problem(self):
+        """None when a message can be sent now, else the reason it cannot (for the UI)."""
+        return self._tx_ready()
+
+    def _tx_ready(self):
+        """None when a message can be queued for the radio, else why not."""
+        if simulation_mode:
+            return None
+        if not self._running:
+            return "the radio service is off"
+        if self._radio is None and not self._bringup_in_progress:
+            return "the radio is not ready"
+        return None
+
     def _dm_attempts(self):
         return self._settings.get("dm_attempts")
 
@@ -329,7 +347,7 @@ class MeshCoreManager:
     def _on_ui_thread(fn):
         """Run fn() on the LVGL thread (where the LEDs and the screen are touched)."""
         try:
-            import lvgl
+            import lvgl as lv
             lv.async_call(lambda _p: fn(), None)
         except Exception:
             fn()
@@ -359,7 +377,7 @@ class MeshCoreManager:
                 try:
                     LightsManager.set_all(*rgb)
                     LightsManager.write()
-                    import lvgl
+                    import lvgl as lv
                     lv.timer_create(lambda t: _off(), LED_MS, None).set_repeat_count(1)
                 except Exception as e:
                     print("MeshCore: led error:", repr(e))
@@ -1181,6 +1199,10 @@ class MeshCoreManager:
             return
         self._running = False
         self._radio_ready = False
+        # Nothing that was waiting goes out later: a message queued now and sent an hour
+        # later, when the service comes back on, is a surprise for both ends of it.
+        self._tx_queue = []
+        self._retries = []
         if not simulation_mode and self._radio is not None:
             # hold the radio lock so we never sleep the chip while the worker is mid-SPI
             self._radio_lock.acquire()
@@ -1543,6 +1565,15 @@ class MeshCoreManager:
         pub, _ = self.get_identity()
         if pub is not None and adv["pubkey"] == pub.hex():
             return
+        if not ADV_TYPE_CHAT <= adv.get("type", 0) <= ADV_TYPE_SENSOR:
+            return       # not one of the four node types: a packet that arrived damaged
+        name = adv.get("name") or ""
+        if "\\x" in name or any(ord(c) < 32 for c in name):
+            name = ""   # undecodable bytes are not a name
+        if not name:
+            # an advert without a name is still a node: label it with what it is
+            name = "%s %s" % (ADV_TYPE_NAMES[adv["type"]], adv["id"])
+        adv["name"] = name
         # Repeaters, room servers and sensors are kept too: the Discovered list shows the
         # whole network around the badge. Only chat nodes can be chatted with (add_contact).
         self._seq += 1
@@ -1554,9 +1585,6 @@ class MeshCoreManager:
         node["hops"] = hops
         node["seq"] = self._seq
         node["heard_ms"] = self._now_ms()
-        if not node.get("name"):
-            # an advert without a name is still a node; label it with its id and its type
-            node["name"] = "%s %s" % (adv.get("type_name", "node"), adv["id"])
         self._nodes[adv["pubkey"]] = node
         # cap learned companions (RAM): evict the least-recently-heard non-contact
         if new_node and len(self._nodes) > MAX_NODES:
@@ -1948,7 +1976,7 @@ class MeshCoreManager:
     def send_dm(self, pubkey_hex, text):
         """Encrypt + send a direct text message to a contact. Returns (ok, err)."""
         text = (text or "").strip()
-        err = check_text(text)
+        err = check_text(text) or self._tx_ready()
         if err:
             return (False, err)
         pub, prv = self.get_identity()
@@ -2279,7 +2307,7 @@ class MeshCoreManager:
     # --- send --------------------------------------------------------------- #
     def send_group_text(self, channel_name, text):
         ch = self.get_channel(channel_name)
-        if ch is None or check_text(text):
+        if ch is None or check_text(text) or self._tx_ready():
             return False
         text = text.strip()
         try:
