@@ -10,14 +10,44 @@ A [MeshCore](https://meshcore.io/) LoRa mesh client for the Fri3d Camp 2026 badg
 (ESP32-S3 + Seeed Wio-SX1262), packaged as a [MicroPythonOS](https://micropythonos.com) app with
 the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://badgehub.eu)).
 
-- **Companions & contacts** — learns companion nodes from adverts; add one as a contact to chat.
+- **Chats** — every channel and contact in one list, newest message first, with unread counters.
+- **Quick messages** — one press puts a phrase in your message ("OK", "On my way", ...); the list
+  is yours to edit.
+- **Discovered nodes & contacts** — nodes heard via adverts, of every type (chat, repeater, room
+  server, sensor), with hops and last-heard. Add a chat node as a contact to chat; favorites sort
+  first.
 - **Public `#` channels** — send/receive group messages, interoperable with the MeshCore apps.
-- **Encrypted direct messages** — 1:1 messages (X25519 + AES-128 + HMAC) with delivery acks.
-- **Identity** — Ed25519 keypair (pure-Python, on-device), signed adverts, contact QR to share.
+- **Private channels** — a new key generated on the badge, a key in hex or base64, or a
+  `meshcore://channel/add` link; share a channel as a QR code.
+- **Encrypted direct messages** — 1:1 messages (X25519 + AES-128 + HMAC) with delivery acks. The
+  first one is flooded; once the contact returns the route, the next ones take it, and only when
+  the last attempt on that route fails does it go back to flooding.
+- **Radio presets** — the presets published by the MeshCore project (EU/UK (Narrow) by default),
+  or your own frequency, bandwidth, spreading factor, coding rate and power. Changed live.
+- **Identity** — Ed25519 keypair (pure-Python, on-device), signed adverts (manual, or automatic
+  every 3 hours at most), contact QR to share.
 - **Background radio service** — an on/off toggle in the Me tab runs the node in the background
   (receive when the app is closed) and self-heals the radio; off = radio idle.
+- **Notifications** — a system notification, the buzzer sound that goes with it, and the badge's
+  LEDs in a colour per message kind (green DM, blue channel).
 
 Wire-compatible with real MeshCore nodes. Protocol logic is pure-Python and unit-tested off-badge.
+
+## Controls
+
+The app is made for the joystick and the buttons first, and every control is also a real button,
+so a tap on the touch screen does the same.
+
+| Input | What it does |
+|---|---|
+| Joystick | move the focus ring |
+| A | choose: open the focused conversation, press the focused button |
+| X | back (the system's back button). In a chat it closes the keyboard first |
+| B, Y | focus to the next / the previous control (the system's behaviour) |
+| MENU | in the lists: a menu for the focused row (mark read, favorite, remove, share). In a chat: show or hide the keyboard |
+| Touch | tap, and drag a list to scroll it |
+
+Messages are at most 150 characters (and 160 bytes); the chat shows `used/150`.
 
 ## Requirements
 
@@ -76,6 +106,11 @@ be.steeman.meshcore/          # the app payload — exactly what ships in the .m
   meshcore_advert.py        # advert parse/build + share URIs
   meshcore_dm.py            # direct-message + ack codec
   meshcore_version.py       # minimum badge firmware + version comparison
+  meshcore_settings.py      # the user settings: defaults, validation (pure Python)
+  meshcore_presets.py       # MeshCore radio presets, time on air (pure Python)
+  meshcore_store.py         # chat histories as JSON files, written atomically (pure Python)
+  meshcore_advert.py        # advert parse/build, contact and channel share URIs
+  meshcore_ui.py            # shared UI building blocks (rows, dialogs, chat rendering)
   meshcore_boot_service.py  # boot_completed service (starts the radio if enabled)
   fonts/                    # Archivo Narrow (OFL), the chat font — see below
 tests/                      # off-badge unit tests (desktop CPython)
@@ -94,9 +129,10 @@ this off before opening the LoRa Chat app, or the upstream MeshCore app if that 
 (`tools/deploy.py` refuses `ttyACMx`/`ttyUSBx` paths, because those numbers change between sessions):
 ```
 ls /dev/serial/by-id/
-python3 tools/deploy.py /dev/serial/by-id/<id>
+python3 tools/deploy.py --reboot /dev/serial/by-id/<id>
 ```
-then power-cycle. Equivalently, and unverified:
+`--reboot` syncs the file system, resets the badge, waits for it and verifies the files again;
+without it, restart the app to run the new code. Equivalently, and unverified:
 ```
 mpremote connect /dev/serial/by-id/<id> fs cp -r be.steeman.meshcore :/apps/
 ```
@@ -113,7 +149,10 @@ Both run in CI on every push (`.github/workflows/ci.yml`), and the release is ga
 `check_app.py` covers what the tests cannot: `meshcore.py`, `meshcore_manager.py` and
 `meshcore_boot_service.py` import `lvgl`/`mpos`, so nothing off-badge can import them -- it
 compiles them, and checks the manifest's entrypoints/classnames, the icon, and that the
-fullname matches the folder (and the BadgeHub slug).
+fullname matches the folder (and the BadgeHub slug). It also fails on a name that is used but
+never defined, on string methods this MicroPython lacks (`str.isalnum`, ...), and on
+`group.focus_obj()` (the LVGL binding only has `lv.group_focus_obj()`): three ways to ship a bug
+that only shows on the badge.
 
 Build the package locally:
 ```
