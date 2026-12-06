@@ -259,6 +259,7 @@ class MeshCoreManager:
         self._ch32_reset_fail_count = 0           # ... of which the readback did not confirm
         self._compat_autodisabled = False         # service was force-disabled this boot
         self._spi_glitches = 0                   # failed status reads that were not a wedge
+        self._rf_switch_fixes = 0                # times the antenna switch was found off RX
         self._dirty_channels = set()              # channel names with unsaved history
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
@@ -483,6 +484,7 @@ class MeshCoreManager:
             "ch32_resets": self._ch32_reset_count,
             "ch32_reset_fails": self._ch32_reset_fail_count,
             "spi_glitches": self._spi_glitches,
+            "rf_switch_fixes": self._rf_switch_fixes,
             "nodes": len(self._nodes),
             "contacts": len(self._contacts),
         }
@@ -1348,6 +1350,20 @@ class MeshCoreManager:
         through here so the worker thread is the SOLE owner of the radio (no cross-thread SPI)."""
         self._tx_queue.append(bytes(raw))
 
+    def _check_rf_switch(self):
+        """The antenna switch (GPIO 46) must sit on the receive path except during a transmit,
+        which happens in this same thread. Once after a boot the radio reported 'listening' and
+        heard nothing at all until it was brought up again, so keep an eye on the pin."""
+        if self._rf_sw is None:
+            return
+        try:
+            if not self._rf_sw.value():
+                self._rf_sw.value(1)
+                self._rf_switch_fixes += 1
+                print("MeshCoreManager: antenna switch was off the receive path; put back")
+        except Exception as e:
+            print("MeshCoreManager: RF switch check error:", repr(e))
+
     def _rx_watchdog(self):
         """Periodically (~2s) make sure the radio is still in continuous RX, and recover it
         if not.
@@ -1358,11 +1374,12 @@ class MeshCoreManager:
         gets a light re-arm; a hard wedge (0x00) or a persistent problem gets a full re-init."""
         if simulation_mode:
             return
+        self._check_rf_switch()
         import time
         now = time.ticks_ms()
         if self._radio is None:
-            # The bring-up never ran. Seen at boot: "could not start radio init: can't create
-            # thread" (the OS starts several services at once, and thread stacks are not all
+            # The bring-up never ran. Seen at every boot so far: "could not start radio init:
+            # can't create thread" (the OS starts several services at once, and thread stacks are not all
             # there yet). Nothing retried it, so the radio stayed off until a restart by hand.
             # Do the bring-up from here instead, rate limited like any other re-init.
             if not self._bringup_in_progress:
@@ -1399,6 +1416,18 @@ class MeshCoreManager:
                 if st != 0x00:
                     self._spi_glitches += 1
                     print("MeshCoreManager: SPI silent, then 0x%02x again (no reset needed)" % st)
+                else:
+                    # Which state was the chip left in? The coprocessor's config register holds
+                    # the LoRa reset line (first field) next to the LCD's; noting it with every
+                    # wedge tells whether something else pulled that line.
+                    try:
+                        import mpos
+                        exp = getattr(mpos, "io_expander", None)
+                        if exp is not None:
+                            print("MeshCoreManager: chip silent; coprocessor config %s"
+                                  % (exp.config,))
+                    except Exception:
+                        pass
             self._last_status_byte = st          # stash for the UI diagnostics (no SPI there)
             # chip mode = status bits [6:4]; 0x50 = RX (healthy).
             if (st & 0x70) == 0x50:
