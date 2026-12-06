@@ -36,7 +36,8 @@ MAX_PASSWORD_LEN = 15             # the firmware's limit for a login
 # batt_mv, tx_queue_len, noise_floor, last_rssi, n_recv, n_sent, air_time_s, up_time_s,
 # n_sent_flood, n_sent_direct, n_recv_flood, n_recv_direct, err_events, last_snr (x 4),
 # n_direct_dups, n_flood_dups, rx_air_time_s, n_recv_errors      (struct RepeaterStats)
-_STATS = struct.Struct("<HHhhIIIIIIIIHhHHII")
+_STATS_FMT = "<HHhhIIIIIIIIHhHHII"      # struct.Struct does not exist in MicroPython
+_STATS_SIZE = struct.calcsize(_STATS_FMT)       # 56 bytes
 STATS_FIELDS = ("batt_mv", "tx_queue_len", "noise_floor", "last_rssi", "n_recv", "n_sent",
                 "air_time_s", "up_time_s", "n_sent_flood", "n_sent_direct", "n_recv_flood",
                 "n_recv_direct", "err_events", "last_snr_x4", "n_direct_dups", "n_flood_dups",
@@ -95,10 +96,10 @@ def parse_login_reply(pt):
 
 def parse_stats(pt):
     """The answer to REQ_GET_STATUS: [echoed timestamp 4][RepeaterStats]."""
-    if len(pt) < 4 + _STATS.size:
+    if len(pt) < 4 + _STATS_SIZE:
         return None
     return {"ts": struct.unpack_from("<I", pt, 0)[0],
-            "stats": dict(zip(STATS_FIELDS, _STATS.unpack_from(pt, 4)))}
+            "stats": dict(zip(STATS_FIELDS, struct.unpack_from(_STATS_FMT, pt, 4)))}
 
 
 def parse_owner(pt):

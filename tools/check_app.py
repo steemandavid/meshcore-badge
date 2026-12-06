@@ -62,6 +62,8 @@ MICROPYTHON_LACKS = (
     # the LVGL binding of that build: the group object has no focus_obj (lv.group_focus_obj()
     # is the call), so this did nothing at all, silently
     ".focus_obj(",
+    # the MicroPython of this build has no struct.Struct class (plain pack/unpack_from only)
+    "struct.Struct(",
 )
 
 

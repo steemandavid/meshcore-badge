@@ -64,7 +64,7 @@ def test_login_reply_and_stats():
                  n_sent=900, air_time_s=7200, up_time_s=93784, n_sent_flood=800, n_sent_direct=100,
                  n_recv_flood=1400, n_recv_direct=100, err_events=0, last_snr_x4=42,
                  n_direct_dups=3, n_flood_dups=77, rx_air_time_s=5000, n_recv_errors=12)
-    body = rq._STATS.pack(*[stats[f] for f in rq.STATS_FIELDS])
+    body = struct.pack(rq._STATS_FMT, *[stats[f] for f in rq.STATS_FIELDS])
     _assert(len(body) == 56, "struct RepeaterStats is 56 bytes on the wire")
     got = rq.parse_stats(struct.pack("<I", 0x662D5A15) + body)
     _assert(got["ts"] == 0x662D5A15 and got["stats"] == stats, got)

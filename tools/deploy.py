@@ -36,14 +36,44 @@ TIMEOUT = 90
 # repl", or a copy that never finishes). Stopping the worker makes the badge quiet; a reboot or
 # a restart of the app starts it again.
 QUIET_SCRIPT = """
-try:
-    import mcbadge_manager, time
-    m = mcbadge_manager.MeshCoreManager.get_instance()
-    m._running = False
-    time.sleep(0.4)          # let the worker leave its loop before the first copy
-    print('radio worker stopped for the deploy')
-except Exception as e:
-    print('nothing to quiet:', e)
+import sys, time
+# Whichever MeshCore manager is loaded (this app's modules were renamed once, so
+# an older version on the badge may carry another name): stop its radio worker.
+for name in list(sys.modules):
+    cls = getattr(sys.modules[name], 'MeshCoreManager', None)
+    if cls is None:
+        continue
+    try:
+        cls.get_instance()._running = False
+        print('radio worker of', name, 'stopped for the deploy')
+    except Exception as e:
+        print('could not stop', name, e)
+time.sleep(0.5)          # let the worker leave its loop before the first copy
+"""
+
+# Runs on the badge after the copy: files of this app that the source tree no longer has (a
+# renamed module, say) are removed. They would otherwise go on being imported by bare name.
+PRUNE_SCRIPT = """
+import os
+keep = set(%r)
+app = %r
+for root, dirs, files in []:
+    pass
+def walk(d):
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for n in names:
+        if n == "__pycache__":
+            continue
+        p = d + "/" + n
+        if os.stat(p)[0] & 0x4000:
+            walk(p)
+        elif p[len(app) + 1:] not in keep:
+            os.remove(p)
+            print('removed stale', p[len(app) + 1:])
+walk(app)
 """
 
 # Runs on the badge. __pycache__ is skipped: the badge writes it itself. remote_app is passed
@@ -201,6 +231,15 @@ def main():
             rc, out = mpremote(port, "fs", "cp", path, "%s/%s" % (remote_app, rel))
             if rc != 0:
                 sys.exit("could not copy %s:\n%s" % (rel, out.strip()))
+
+    if not check_only:
+        # Files of earlier versions that no longer exist in the source tree (a renamed module):
+        # left in place they go on being found by bare name.
+        prune = PRUNE_SCRIPT % (sorted(rel for rel, _ in files), remote_app.lstrip(":"))
+        rc, out = mpremote(port, "exec", prune)
+        for line in out.splitlines():
+            if line.startswith("removed stale"):
+                print("  " + line)
 
     problems = verify(port, appdir, files)
 
