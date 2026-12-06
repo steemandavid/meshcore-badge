@@ -13,6 +13,12 @@ from meshcore_ui import (GREY, ACCENT, narrow_font, focusable, bare, hrow, label
                          refocus, dialog, notice, send_mark)
 
 
+# Set by meshcore.py once its screens exist (it imports this module, so this module cannot
+# import QuickPickActivity back from it). A lazy "from meshcore import ..." inside a method
+# does not work on the badge: the app's folder is no longer on the import path by then.
+QUICK_PICK_ACTIVITY = None
+
+
 class ChatActivity(Activity):
     """A conversation: the messages, an input line, and Quick / Keyboard / Send.
 
@@ -265,8 +271,10 @@ class ChatActivity(Activity):
 
     # --- quick messages ----------------------------------------------------- #
     def _pick_quick(self):
-        from meshcore import QuickPickActivity     # the app's module, like the manager does
-        self.startActivityForResult(Intent(activity_class=QuickPickActivity), self._on_quick)
+        if QUICK_PICK_ACTIVITY is None:
+            notice("The quick messages are not available")
+            return
+        self.startActivityForResult(Intent(activity_class=QUICK_PICK_ACTIVITY), self._on_quick)
 
     def _on_quick(self, result):
         if not result or not result.get("result_code"):

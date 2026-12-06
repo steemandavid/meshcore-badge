@@ -284,6 +284,30 @@ def test_watchdog_confirms_a_silent_chip_before_resetting():
     print("watchdog confirms a silent chip: ok")
 
 
+def test_radio_that_never_brought_up_is_retried():
+    """At boot the radio init thread could not be created ('can't create thread'), and then
+    nothing ever tried again: no radio object, so the watchdog skipped it, and the radio stayed
+    off until it was restarted by hand."""
+    was = mm.simulation_mode
+    mm.simulation_mode = False
+    try:
+        m = _fresh()
+        m._running = True
+        _assert(m._radio is None and not m._radio_ready)
+        m._rx_watchdog()                      # the worker's idle call
+        _assert(m._reinit_count == 1, "the watchdog skipped a manager whose bring-up never ran")
+        m._last_reinit_ms = mm.MeshCoreManager._now_ms()      # inside the back-off window
+        m._rx_watchdog()
+        _assert(m._reinit_count == 1, "must stay rate limited")
+        m._bringup_in_progress = True         # and must not stack on a running bring-up
+        m._last_reinit_ms = 0
+        m._rx_watchdog()
+        _assert(m._reinit_count == 1)
+    finally:
+        mm.simulation_mode = was
+    print("radio without bring-up is retried: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

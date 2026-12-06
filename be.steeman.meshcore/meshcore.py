@@ -31,6 +31,8 @@ from mpos import (Activity, Intent, MposKeyboard, InputActivity, DisplayMetrics,
 from mpos.ui.input_manager import InputManager      # navigation gating (the MENU button)
 from meshcore_chat import ChatActivity, ChannelChatActivity, DMChatActivity
 
+import meshcore_manager
+import meshcore_chat
 from meshcore_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
 from meshcore_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES
 import meshcore_version
@@ -1660,3 +1662,18 @@ class ShareQRActivity(Activity):
         lbl.set_text(text)
         lbl.center()
         self.setContentView(screen)
+
+
+# --- wiring between the screens and the manager ----------------------------- #
+# The manager posts notifications while the app is closed, and those should open the
+# conversation they are about. It cannot import this module lazily (see meshcore_chat.py), so
+# it calls this factory instead.
+def notification_intent(kind, key):
+    """The Intent to open a conversation from a notification: kind is "dm" or "channel"."""
+    if kind == "dm":
+        return Intent(activity_class=DMChatActivity, extras={"pubkey": key})
+    return Intent(activity_class=ChannelChatActivity, extras={"channel": key})
+
+
+meshcore_manager.INTENT_FACTORY = notification_intent
+meshcore_chat.QUICK_PICK_ACTIVITY = QuickPickActivity

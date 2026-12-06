@@ -20,6 +20,7 @@ Usage: check_app.py <app-dir> [--slug SLUG]
 """
 import ast
 import builtins
+import re
 import json
 import os
 import struct
@@ -67,17 +68,37 @@ MICROPYTHON_LACKS = (
 def check_micropython(appdir):
     """Every .py is scanned for what desktop Python has and MicroPython lacks."""
     errors = 0
+    app_import = re.compile(r"^\s+(from|import)\s+(meshcore\w*)")
+    top_import = re.compile(r"^(from|import)\s+(meshcore\w*)")
     for name in sorted(os.listdir(appdir)):
         if not name.endswith(".py"):
             continue
         path = os.path.join(appdir, name)
         with open(path, encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
+            lines_ = fh.readlines()
+        # an app module the file imports at the top is in sys.modules for good, so a later
+        # "from it import a name" works; one it never imported at the top is not on the path
+        at_top = set()
+        for line in lines_:
+            m_ = top_import.match(line)
+            if m_:
+                at_top.add(m_.group(2))
+        for lineno, line in enumerate(lines_, 1):
                 code = line.split("#", 1)[0]
                 for needle in MICROPYTHON_LACKS:
                     if needle in code:
                         errors += fail("%s:%d uses %s, which MicroPython does not have"
                                        % (name, lineno, needle.strip(".(")))
+                # An import of one of the app's own modules inside a function: the app's folder
+                # is only on the import path while the app starts, so this fails later (or,
+                # for the UI module, quietly loads a second copy of it).
+                m_ = app_import.match(line)
+                if m_ and m_.group(2) not in at_top and m_.group(2) not in ("meshcore",):
+                    errors += fail("%s:%d: late import of %s, which this file does not import "
+                                   "at the top; import it there" % (name, lineno, m_.group(2)))
+                elif m_ and m_.group(2) == "meshcore":
+                    errors += fail("%s:%d: late import of the UI module; the screens are wired "
+                                   "together at the end of meshcore.py instead" % (name, lineno))
                 stripped = code.strip()
                 if stripped.startswith("async ") or stripped.startswith("await "):
                     errors += fail("%s:%d uses async/await, which this app does not use on the "

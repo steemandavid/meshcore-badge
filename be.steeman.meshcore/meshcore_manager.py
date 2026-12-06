@@ -182,6 +182,12 @@ REINIT_BACKOFF_MAX_MS = 60000
 # to hand out: everyone who knows the name derives the same one. Removable like any other.
 DEFAULT_CHANNEL = "fri3dcamp"
 
+# Set by the UI module (meshcore.py): INTENT_FACTORY(kind, key) -> Intent, or None. A
+# notification carries it so that tapping it opens the conversation it is about. The manager
+# used to try "from meshcore import DMChatActivity" here, which on the badge imported a second
+# copy of the whole UI module at best, and failed at worst.
+INTENT_FACTORY = None
+
 MESHCORE_APP = "be.steeman.meshcore"
 NICKNAME_PREFS = MESHCORE_APP
 
@@ -1350,10 +1356,18 @@ class MeshCoreManager:
         an SPI glitch on the LCD-shared bus can drop it to STANDBY (DIO1 never rises -> silently
         deaf) or wedge it entirely (GetStatus returns 0x00 = unresponsive on SPI). A standby
         gets a light re-arm; a hard wedge (0x00) or a persistent problem gets a full re-init."""
-        if simulation_mode or self._radio is None:
+        if simulation_mode:
             return
         import time
         now = time.ticks_ms()
+        if self._radio is None:
+            # The bring-up never ran. Seen at boot: "could not start radio init: can't create
+            # thread" (the OS starts several services at once, and thread stacks are not all
+            # there yet). Nothing retried it, so the radio stayed off until a restart by hand.
+            # Do the bring-up from here instead, rate limited like any other re-init.
+            if not self._bringup_in_progress:
+                self._attempt_reinit(now)
+            return
         if time.ticks_diff(now, self._last_rx_check_ms) < 2000:
             return
         self._last_rx_check_ms = now
@@ -2296,11 +2310,10 @@ class MeshCoreManager:
                 return
             intent = None
             try:
-                from mpos import Intent
-                from meshcore import DMChatActivity
-                intent = Intent(activity_class=DMChatActivity, extras={"pubkey": pubkey_hex})
-            except Exception:
-                intent = None
+                if INTENT_FACTORY is not None:
+                    intent = INTENT_FACTORY("dm", pubkey_hex)
+            except Exception as e:
+                print("MeshCore: dm intent error:", repr(e))
             text = msg.get("text", "")
             if len(text) > 80:
                 text = text[:77] + "..."
@@ -2330,12 +2343,10 @@ class MeshCoreManager:
             # module isn't importable yet (e.g. app never opened this session).
             intent = None
             try:
-                from mpos import Intent
-                from meshcore import ChannelChatActivity
-                intent = Intent(activity_class=ChannelChatActivity,
-                                extras={"channel": channel_name})
-            except Exception:
-                intent = None
+                if INTENT_FACTORY is not None:
+                    intent = INTENT_FACTORY("channel", channel_name)
+            except Exception as e:
+                print("MeshCore: intent error:", repr(e))
             text = "%s: %s" % (msg.get("sender", "?"), msg.get("text", ""))
             if len(text) > 80:
                 text = text[:77] + "..."
