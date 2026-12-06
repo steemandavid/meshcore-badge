@@ -120,6 +120,13 @@ MAX_PACKETS = 100       # raw log cap
 MAX_MESSAGES = 200      # per-conversation history cap (default of the max_messages setting)
 MAX_TEXT_BYTES = 160    # the firmware's MAX_TEXT_LEN: a longer text can never be sent
 HIST_FLUSH_MS = 5000    # channel histories are written at most this often (flash wear)
+# A queued packet waits this long (at random in between) before it goes out. The node it
+# answers has just transmitted itself and only starts listening again about 120 ms after that;
+# an answer sent at once was on the air before the other side listened again. Measured between
+# two badges: two of three DM acknowledgements in a row were sent like that, and missed. It
+# also keeps two nodes that answer the same packet from answering in the same instant.
+TX_DELAY_MIN_MS = 250
+TX_DELAY_MAX_MS = 500
 LED_MS = 3000           # how long a message lights the LEDs
 MAX_NODES = 100         # learned-companions cap (RAM; a busy camp adverts many badges)
 # Resends. A byte-identical packet is useless: every node keeps a "seen" table of packet
@@ -222,7 +229,7 @@ class MeshCoreManager:
         self._subscribers = []
         self._sim_started = False
         self._rx_queue = []                      # (raw, rssi, snr) awaiting processing
-        self._tx_queue = []                      # raw packet bytes awaiting transmit
+        self._tx_queue = []                      # (raw packet, earliest ticks_ms) awaiting transmit
         self._worker_running = False
         self._last_rx_check_ms = 0               # RX watchdog: last chip-mode check
         self._last_reinit_ms = 0                 # RX watchdog: last full re-init (rate limit)
@@ -1349,8 +1356,13 @@ class MeshCoreManager:
 
     def _enqueue_tx(self, raw):
         """Queue an outgoing packet; the worker transmits it in the next RX gap. All TX flows
-        through here so the worker thread is the SOLE owner of the radio (no cross-thread SPI)."""
-        self._tx_queue.append(bytes(raw))
+        through here so the worker thread is the SOLE owner of the radio (no cross-thread SPI).
+
+        It goes out a quarter to half a second from now (TX_DELAY_MIN_MS..TX_DELAY_MAX_MS), not
+        at once: the node it answers is still coming back from its own transmit."""
+        span = TX_DELAY_MAX_MS - TX_DELAY_MIN_MS
+        delay = TX_DELAY_MIN_MS + (self._rand_byte() * span) // 255
+        self._tx_queue.append((bytes(raw), self._now_ms() + delay))
 
     def _check_rf_switch(self):
         """The antenna switch (GPIO 46) must sit on the receive path except during a transmit,
@@ -1533,12 +1545,14 @@ class MeshCoreManager:
             did_tx = False
             if (self._tx_queue and (simulation_mode or self._radio_ready)
                     and not did_rx and not self._rx_pending()):
-                raw = self._tx_queue.pop(0)
-                try:
-                    self._transmit(raw)
-                except Exception as e:
-                    print("MeshCoreManager: tx drain error:", repr(e))
-                did_tx = True
+                raw, due = self._tx_queue[0]
+                if simulation_mode or self._ms_since(due) >= 0:
+                    self._tx_queue.pop(0)
+                    try:
+                        self._transmit(raw)
+                    except Exception as e:
+                        print("MeshCoreManager: tx drain error:", repr(e))
+                    did_tx = True
             # 4) The RX watchdog, every iteration (it limits itself to once per 2 s). It used
             # to run only when there was nothing to do, so a queue that kept the loop busy kept
             # a wedged radio wedged.

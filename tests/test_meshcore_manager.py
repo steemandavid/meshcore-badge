@@ -356,6 +356,22 @@ def test_no_transmit_to_a_silent_chip():
     print("no transmit to a silent chip: ok")
 
 
+def test_queued_packet_waits_before_it_goes_out():
+    """An answer sent at once is on the air before the other side listens again (it only starts
+    listening about 120 ms after its own transmit): two of three DM acknowledgements in a row
+    were sent like that, and missed."""
+    m = _fresh()
+    now = mm.MeshCoreManager._now_ms()
+    for _ in range(40):
+        m._enqueue_tx(b"packet")
+    dues = [due for _, due in m._tx_queue]
+    _assert(all(now + mm.TX_DELAY_MIN_MS <= d <= mm.MeshCoreManager._now_ms() + mm.TX_DELAY_MAX_MS for d in dues),
+            "a packet was due too early or too late")
+    _assert(len(set(dues)) > 5, "the delay should be at random, or two nodes collide")
+    _assert([raw for raw, _ in m._tx_queue] == [b"packet"] * 40)
+    print("queued packet waits: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
