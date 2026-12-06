@@ -132,7 +132,9 @@ HIST_FLUSH_MS = 5000    # channel histories are written at most this often (flas
 # command or data bytes. That is what silences the chip (status 0x00) and leaves its RX timeout
 # flag set; on a badge it happened every few minutes. So screen refreshes are stopped around
 # every radio transaction, and a refresh that was already queued is given time to finish first.
-DISPLAY_SETTLE_MS = 12
+# 12 ms removed every radio reset but left a latched RX timeout about every 12 minutes;
+# 30 ms is being measured against that (a full redraw with its flush takes longer than 12 ms).
+DISPLAY_SETTLE_MS = 30
 TX_DELAY_MIN_MS = 250
 TX_DELAY_MAX_MS = 500
 LED_MS = 3000           # how long a message lights the LEDs
