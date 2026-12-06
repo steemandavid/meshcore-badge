@@ -2468,19 +2468,29 @@ class MeshCoreManager:
             print("MeshCoreManager: cannot TX, radio not ready")
             return False
         import time
+        # Is the chip there? A transmit to a silent chip does not fail fast: the driver blocks
+        # in its SPI command timeout, minutes long, with this thread (and so the watchdog, which
+        # lives here) stuck inside. Measured on a badge: two packets queued, the radio deaf for
+        # minutes, then ERR_SPI_CMD_TIMEOUT. So ask first, and leave the packet queued.
+        self._radio_lock.acquire()
+        silent = True
+        try:
+            silent = (self._radio.getStatus() == 0x00)
+        except Exception:
+            silent = True                  # no answer at all
+        finally:
+            self._radio_lock.release()
+        if silent:
+            self._silent_tx += 1
+            print("MeshCoreManager: chip silent, packet left queued (%d)" % len(self._tx_queue))
+            # Tell the watchdog now rather than on its next round, without waiting out a
+            # back-off grown by earlier failures: a queued packet is waiting for this radio.
+            self._rx_bad = max(self._rx_bad, 1)
+            self._last_reinit_ms = 0
+            return False
         ok = False
-        silent = False
         self._radio_lock.acquire()
         try:
-            # Is the chip there? A transmit to a silent chip does not fail fast: the driver
-            # waits for its SPI command timeout, minutes long, with this thread (and so the
-            # watchdog, which lives here) stuck inside. Measured on a badge: ERR_SPI_CMD_TIMEOUT
-            # after minutes, with two packets queued and the radio deaf all the time.
-            if self._radio.getStatus() == 0x00:
-                silent = True
-                self._silent_tx += 1
-                print("MeshCoreManager: chip silent, packet left queued (%d)" % len(self._tx_queue))
-                return False
             # RF switch: GPIO46 HIGH = RX path, LOW = TX path. Route the antenna to the
             # PA for the duration of the transmit, or nothing radiates.
             if self._rf_sw is not None:
@@ -2513,11 +2523,6 @@ class MeshCoreManager:
             except Exception:
                 pass
             self._radio_lock.release()
-        if silent:
-            # Let the watchdog know now rather than on its next round, and do not wait out a
-            # back-off grown by earlier failures: a queued packet is waiting for this radio.
-            self._rx_bad = max(self._rx_bad, 1)
-            self._last_reinit_ms = 0
         return ok
 
     # --- time, when the badge has no clock of its own ----------------------- #

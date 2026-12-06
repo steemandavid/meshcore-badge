@@ -341,10 +341,12 @@ def test_no_transmit_to_a_silent_chip():
         r = SilentRadio(0x00)
         m._radio = r
         _assert(m._enqueue_tx(b"\x15\x00abc") is None)
+        m._last_reinit_ms = mm.MeshCoreManager._now_ms()
         _assert(m._transmit(b"\x15\x00abc") is False)
         _assert(r.sent == [], "a packet was handed to a chip that does not answer")
         _assert(m.radio_status()["silent_tx"] == 1)
         _assert(m._last_reinit_ms == 0, "the watchdog should not wait out its back-off now")
+        _assert(not m._radio_lock.locked(), "the radio lock must be released on that path")
         r2 = SilentRadio(0x52)
         m._radio = r2
         m._rf_sw = None
