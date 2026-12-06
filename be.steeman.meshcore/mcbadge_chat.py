@@ -7,14 +7,14 @@ import lvgl as lv
 
 from mpos import Activity, Intent, MposKeyboard, InputManager
 
-from meshcore_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
-import meshcore_clock
-from meshcore_ui import (GREY, ACCENT, narrow_font, focusable, bare, hrow, label, hint, button,
+from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
+import mcbadge_clock
+from mcbadge_ui import (GREY, ACCENT, narrow_font, focusable, bare, hrow, label, hint, button,
                          refocus, dialog, notice, send_mark)
 
 
 # Set by meshcore.py once its screens exist (it imports this module, so this module cannot
-# import QuickPickActivity back from it). A lazy "from meshcore import ..." inside a method
+# import QuickPickActivity back from it). A lazy "from mcbadge import ..." inside a method
 # does not work on the badge: the app's folder is no longer on the import path by then.
 QUICK_PICK_ACTIVITY = None
 
@@ -114,7 +114,7 @@ class ChatActivity(Activity):
 
     def _line(self, m):
         """One message as a line of text, newest part first: the time when it is known."""
-        when = meshcore_clock.format_time(m.get("ts"))
+        when = mcbadge_clock.format_time(m.get("ts"))
         if m.get("incoming"):
             return "%s%s: %s" % (when + " " if when else "", m.get("sender", "?"), m.get("text", ""))
         return "%sme: %s%s" % (when + " " if when else "", m.get("text", ""),
@@ -140,7 +140,7 @@ class ChatActivity(Activity):
         return lbl
 
     def _msg_row(self, m, today):
-        day = meshcore_clock.format_day(m.get("ts"), today)
+        day = mcbadge_clock.format_day(m.get("ts"), today)
         if day and day != self._last_day:
             self._last_day = day
             self._line_row("---- %s ----" % day)
@@ -224,8 +224,8 @@ class ChatActivity(Activity):
         mgr = MeshCoreManager.get_instance()
         lines = [m.get("text", "")]
         when = m.get("ts")
-        stamp = ("%s %s" % (meshcore_clock.format_day(when, mgr.now_s()),
-                             meshcore_clock.format_time(when, True))).strip()
+        stamp = ("%s %s" % (mcbadge_clock.format_day(when, mgr.now_s()),
+                             mcbadge_clock.format_time(when, True))).strip()
         lines.append("")
         if m.get("incoming"):
             lines.append("From " + (m.get("sender") or "?"))

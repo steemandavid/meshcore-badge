@@ -3,7 +3,7 @@
 Hardware-independent and unit-testable off-badge -- deliberately free of `mpos`, `lvgl` and
 `drivers` imports at module level, so the translation logic can be exercised in desktop
 CPython against fake chip objects (the modules that actually talk to the radio cannot be
-imported off-badge at all).  Same rationale as meshcore_version.
+imported off-badge at all).  Same rationale as mcbadge_version.
 
 Why this exists:
 

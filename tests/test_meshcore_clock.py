@@ -5,7 +5,7 @@ Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_clock.py
 
 import time
 
-import meshcore_clock as mc
+import mcbadge_clock as mc
 
 
 def _assert(c, m=""):

@@ -8,7 +8,7 @@ Values are only accepted when they are valid: a corrupt or hand-edited preferenc
 never leave the app with, say, zero send attempts or an advert every minute.
 """
 
-import meshcore_presets
+import mcbadge_presets
 
 DEFAULT_QUICK_MESSAGES = ["OK", "Yes", "No", "On my way", "Where are you?", "Come to the bar"]
 MIN_AUTO_ADVERT_H = 3          # NF-6: never flood an advert more often than this
@@ -40,8 +40,8 @@ DEFAULTS = {
     "lat": (str, ""),
     "lon": (str, ""),
     "quick_messages": (list, list(DEFAULT_QUICK_MESSAGES)),
-    # title of a meshcore_presets.PRESETS entry, or None when custom_radio is in use
-    "preset": (str, meshcore_presets.DEFAULT_PRESET),
+    # title of a mcbadge_presets.PRESETS entry, or None when custom_radio is in use
+    "preset": (str, mcbadge_presets.DEFAULT_PRESET),
     # {"freq": MHz, "sf": n, "bw": kHz, "cr": n, "power": dBm}; only valid when preset is None
     "custom_radio": (dict, None),
     "tx_power": (int, 22),
@@ -179,13 +179,13 @@ class Settings:
         if name == "preset":
             if value is None or value == "":
                 return None
-            if value not in meshcore_presets.preset_titles():
+            if value not in mcbadge_presets.preset_titles():
                 raise ValueError("unknown preset")
             return value
         if name == "custom_radio":
             if not value:              # no custom configuration: the preset is used
                 return None            # (SharedPreferences returns {} for a missing dict)
-            ok, err = meshcore_presets.check_radio(value)
+            ok, err = mcbadge_presets.check_radio(value)
             if not ok:
                 raise ValueError(err)
             return dict(value)
@@ -202,7 +202,7 @@ class Settings:
             out = dict(custom)
             out.setdefault("power", self.get("tx_power"))
             return out
-        radio = dict(meshcore_presets.preset_radio(self.get("preset")))
+        radio = dict(mcbadge_presets.preset_radio(self.get("preset")))
         radio["power"] = self.get("tx_power")
         return radio
 

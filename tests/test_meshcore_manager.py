@@ -15,8 +15,8 @@ if not hasattr(time, "ticks_ms"):          # MicroPython API, absent on desktop 
 if not hasattr(time, "sleep_ms"):
     time.sleep_ms = lambda ms: None
 
-import meshcore_manager as mm
-from meshcore_manager import MeshCoreManager, plan_retry
+import mcbadge_manager as mm
+from mcbadge_manager import MeshCoreManager, plan_retry
 
 
 def _assert(c, m=""):

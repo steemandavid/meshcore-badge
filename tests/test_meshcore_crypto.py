@@ -1,4 +1,4 @@
-"""Desktop CPython tests for meshcore_crypto (Ed25519 identity).
+"""Desktop CPython tests for mcbadge_crypto (Ed25519 identity).
 
 Run:  python3 test_meshcore_crypto.py
 
@@ -9,8 +9,8 @@ key format (SHA512(seed)) produces the same keys/signatures as the seed path.
 
 import hashlib
 
-import meshcore_crypto as mc
-from meshcore_crypto import (
+import mcbadge_crypto as mc
+from mcbadge_crypto import (
     _sha512_pure, _publickey_from_seed, _sign_with_seed,
     meshcore_private_key, public_key_from_private, sign, verify,
     generate_keypair, shared_secret,

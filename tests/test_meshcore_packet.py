@@ -1,4 +1,4 @@
-"""Desktop CPython tests for meshcore_packet.
+"""Desktop CPython tests for mcbadge_packet.
 
 Run directly:   python3 test_meshcore_packet.py
 Or via pytest:  pytest test_meshcore_packet.py
@@ -6,7 +6,7 @@ Or via pytest:  pytest test_meshcore_packet.py
 
 import struct
 
-from meshcore_packet import (
+from mcbadge_packet import (
     MeshCorePacket, make_header, encode_path_len, is_valid_path_len,
     ROUTE_TYPE_TRANSPORT_FLOOD, ROUTE_TYPE_FLOOD, ROUTE_TYPE_DIRECT,
     ROUTE_TYPE_TRANSPORT_DIRECT,

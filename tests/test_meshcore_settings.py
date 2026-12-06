@@ -6,8 +6,8 @@ These are the mistakes that are invisible until someone is on a camp with a badg
 an advert every minute, has zero send attempts, or sleeps the wrong time after a transmit.
 """
 
-import meshcore_presets as mp
-import meshcore_settings as ms
+import mcbadge_presets as mp
+import mcbadge_settings as ms
 
 
 def _assert(c, m=""):

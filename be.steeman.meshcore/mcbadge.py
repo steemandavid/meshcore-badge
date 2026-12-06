@@ -6,7 +6,7 @@
 #   MeshCoreHome              -- launcher activity. Tabs: Chats, Contacts (contacts or
 #                                discovered nodes), Channels, and a gear tab (service, radio
 #                                settings, identity).
-#   ChannelChatActivity / DMChatActivity -- one conversation (meshcore_chat.py).
+#   ChannelChatActivity / DMChatActivity -- one conversation (mcbadge_chat.py).
 #   QuickPickActivity         -- the quick messages: one press puts one in your message.
 #   ListEditorActivity        -- edit a list of short texts (quick messages, blocked senders).
 #   ContactActivity           -- what is known about a contact.
@@ -29,18 +29,18 @@ import lvgl as lv
 from mpos import (Activity, Intent, MposKeyboard, InputActivity, DisplayMetrics,
                   add_focus_border)
 from mpos.ui.input_manager import InputManager      # navigation gating (the MENU button)
-from meshcore_chat import ChatActivity, ChannelChatActivity, DMChatActivity
+from mcbadge_chat import ChatActivity, ChannelChatActivity, DMChatActivity
 
-import meshcore_manager
-import meshcore_chat
-from meshcore_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
-from meshcore_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES
-import meshcore_version
-import meshcore_presets
-import meshcore_settings
+import mcbadge_manager
+import mcbadge_chat
+from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
+from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES
+import mcbadge_version
+import mcbadge_presets
+import mcbadge_settings
 # The UI helpers. Imported at module load like every sibling: a lazy import inside a function
 # runs after the app dir has left sys.path and fails on MicroPython.
-from meshcore_ui import (BTN_BG, RED, WHITE, GREEN, GREY, ACCENT, dark, hrow, label, hint, button,
+from mcbadge_ui import (BTN_BG, RED, WHITE, GREEN, GREY, ACCENT, dark, hrow, label, hint, button,
                          rows_container, list_row, refocus, dialog, confirm, notice, menu, ago)
 
 try:
@@ -476,12 +476,12 @@ class MeshCoreHome(Activity):
             # The Me tab was built in onCreate, before the flip, so its button still says ON.
             self._sync_service_button()
 
-        fmt = meshcore_version.format_version
+        fmt = mcbadge_version.format_version
         # The OS floor goes in the log, not the dialog: it is the useful number in a serial
         # capture, and the useless one on screen (no such release is downloadable).
         print("MeshCoreHome: unsupported coprocessor firmware %s (need %s, OS floor %s)"
-              % (fmt(version), fmt(meshcore_version.MIN_CH32_FW),
-                 fmt(meshcore_version.MIN_MPOS_RELEASE)))
+              % (fmt(version), fmt(mcbadge_version.MIN_CH32_FW),
+                 fmt(mcbadge_version.MIN_MPOS_RELEASE)))
 
         grp = None
         prev = None
@@ -506,7 +506,7 @@ class MeshCoreHome(Activity):
             "Update your badge to the latest MicroPythonOS -- it installs the new "
             "coprocessor firmware for you at the next boot. If OSUpdate says the badge is "
             "already up to date, see the MeshCore README."
-            % (fmt(version), fmt(meshcore_version.MIN_CH32_FW)))
+            % (fmt(version), fmt(mcbadge_version.MIN_CH32_FW)))
         if turned_off:
             text += ("\n\nThe background radio service has been turned OFF. You can turn it "
                      "back on in the Me tab, but the risk above applies until you update.")
@@ -760,7 +760,7 @@ class MeshCoreHome(Activity):
             return
         if version is None:
             return          # not a fri3d_2026 badge (or unreadable) -- nothing useful to say
-        fmt = meshcore_version.format_version
+        fmt = mcbadge_version.format_version
         lbl = lv.label(tab)
         lbl.set_long_mode(lv.label.LONG_MODE.WRAP)
         lbl.set_width(lv.pct(100))
@@ -769,7 +769,7 @@ class MeshCoreHome(Activity):
             lbl.set_text("Badge firmware: %s" % fmt(version))
         else:
             lbl.set_text("Badge firmware: %s  -- UNSUPPORTED, needs %s. Update MicroPythonOS."
-                         % (fmt(version), fmt(meshcore_version.MIN_CH32_FW)))
+                         % (fmt(version), fmt(mcbadge_version.MIN_CH32_FW)))
             lbl.set_style_text_color(lv.color_hex(RED), lv.PART.MAIN)
 
 
@@ -1124,7 +1124,7 @@ class SettingsListActivity(Activity):
 def radio_items():
     """The rows of "Radio settings" (F-RD-1): a MeshCore preset, or your own values."""
     m = MeshCoreManager.get_instance()
-    titles = meshcore_presets.preset_titles()
+    titles = mcbadge_presets.preset_titles()
 
     def use_now():
         return "custom" if m.get_setting("preset") is None else "preset"
@@ -1136,7 +1136,7 @@ def radio_items():
             if not ok:
                 return (ok, err)
             return m.set_setting("preset", None)
-        title = m.get_setting("preset") or meshcore_presets.DEFAULT_PRESET
+        title = m.get_setting("preset") or mcbadge_presets.DEFAULT_PRESET
         return m.set_setting("preset", title)        # the custom values are kept for later
 
     custom = {"group": "custom_radio"}
@@ -1151,13 +1151,13 @@ def radio_items():
         dict(custom, title="Frequency", field="freq", ui="textarea", cast="float",
              note="In MHz, e.g. 869.618. Must stay inside the band you may use."),
         dict(custom, title="Bandwidth", field="bw", ui="dropdown",
-             options=[("%s kHz" % b, b) for b in meshcore_presets.BANDWIDTHS]),
+             options=[("%s kHz" % b, b) for b in mcbadge_presets.BANDWIDTHS]),
         dict(custom, title="Spreading factor", field="sf", ui="dropdown",
-             options=[("SF%d" % sf, sf) for sf in range(meshcore_presets.SF_MIN,
-                                                        meshcore_presets.SF_MAX + 1)]),
+             options=[("SF%d" % sf, sf) for sf in range(mcbadge_presets.SF_MIN,
+                                                        mcbadge_presets.SF_MAX + 1)]),
         dict(custom, title="Coding rate", field="cr", ui="dropdown",
-             options=[("4/%d" % cr, cr) for cr in range(meshcore_presets.CR_MIN,
-                                                        meshcore_presets.CR_MAX + 1)]),
+             options=[("4/%d" % cr, cr) for cr in range(mcbadge_presets.CR_MIN,
+                                                        mcbadge_presets.CR_MAX + 1)]),
         {"title": "Transmit power", "name": "tx_power", "ui": "slider", "min": 0, "max": 22,
          "help": "dBm"},
     ]
@@ -1359,15 +1359,15 @@ class ListEditorActivity(Activity):
 
 def quick_list_extras():
     m = MeshCoreManager.get_instance()
-    return {"title": "Quick messages", "max": meshcore_settings.MAX_QUICK_MESSAGES,
+    return {"title": "Quick messages", "max": mcbadge_settings.MAX_QUICK_MESSAGES,
             "hint": "Up to %d. In a chat, Quick puts one in your message with a single press."
-                    % meshcore_settings.MAX_QUICK_MESSAGES,
+                    % mcbadge_settings.MAX_QUICK_MESSAGES,
             "get": m.get_quick_messages, "save": m.set_quick_messages}
 
 
 def blocked_list_extras():
     m = MeshCoreManager.get_instance()
-    return {"title": "Blocked senders", "max": meshcore_settings.MAX_BLOCKED,
+    return {"title": "Blocked senders", "max": mcbadge_settings.MAX_BLOCKED,
             "hint": "Channel messages from these names are dropped.",
             "get": lambda: m.get_setting("blocked_senders") or [],
             "save": lambda items: m.set_setting("blocked_senders", items)}
@@ -1666,7 +1666,7 @@ class ShareQRActivity(Activity):
 
 # --- wiring between the screens and the manager ----------------------------- #
 # The manager posts notifications while the app is closed, and those should open the
-# conversation they are about. It cannot import this module lazily (see meshcore_chat.py), so
+# conversation they are about. It cannot import this module lazily (see mcbadge_chat.py), so
 # it calls this factory instead.
 def notification_intent(kind, key):
     """The Intent to open a conversation from a notification: kind is "dm" or "channel"."""
@@ -1675,5 +1675,5 @@ def notification_intent(kind, key):
     return Intent(activity_class=ChannelChatActivity, extras={"channel": key})
 
 
-meshcore_manager.INTENT_FACTORY = notification_intent
-meshcore_chat.QUICK_PICK_ACTIVITY = QuickPickActivity
+mcbadge_manager.INTENT_FACTORY = notification_intent
+mcbadge_chat.QUICK_PICK_ACTIVITY = QuickPickActivity

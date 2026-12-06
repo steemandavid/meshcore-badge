@@ -11,7 +11,7 @@ from mpos import Service
 
 # Import the manager at module load time: the app dir is on sys.path during this import,
 # but not later when onStart() runs, so importing here caches it in sys.modules.
-from meshcore_manager import MeshCoreManager
+from mcbadge_manager import MeshCoreManager
 
 
 class MeshCoreBootService(Service):

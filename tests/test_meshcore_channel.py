@@ -1,4 +1,4 @@
-"""Desktop CPython tests for meshcore_channel (public group channel codec).
+"""Desktop CPython tests for mcbadge_channel (public group channel codec).
 
 Run directly:   python3 test_meshcore_channel.py
 Or via pytest:  pytest test_meshcore_channel.py
@@ -10,8 +10,8 @@ import struct
 
 import hashlib as _hashlib
 
-import meshcore_channel as mc
-from meshcore_channel import (
+import mcbadge_channel as mc
+from mcbadge_channel import (
     _PyAES, hmac_sha256, PUBLIC_CHANNEL, Channel,
     decode_group_text, encode_group_text, hashtag_secret,
 )
@@ -144,7 +144,7 @@ def test_hashtag_channel_build_and_roundtrip():
 
 def test_channel_kinds():
     """The three kinds differ in how you JOIN them, which is what the UI must show."""
-    from meshcore_channel import PUBLIC_CHANNEL
+    from mcbadge_channel import PUBLIC_CHANNEL
     _assert(PUBLIC_CHANNEL.kind == "public", "the shipped channel is the public one")
     _assert(PUBLIC_CHANNEL.name == "Public", "and it is not a #channel")
 

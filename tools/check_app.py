@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Static checks on the app bundle -- the failures that only show up on the badge.
 
-The unit tests cover the protocol modules, but meshcore.py / meshcore_manager.py /
-meshcore_boot_service.py import lvgl and mpos, so they cannot even be imported on a desktop:
+The unit tests cover the protocol modules, but meshcore.py / mcbadge_manager.py /
+mcbadge_boot_service.py import lvgl and mpos, so they cannot even be imported on a desktop:
 nothing off-badge ever looked at them. These are the checks that catch the "it installs and
 then does nothing" class of bug without needing a badge:
 

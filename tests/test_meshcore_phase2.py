@@ -16,10 +16,10 @@ if not hasattr(time, "ticks_ms"):          # MicroPython API, absent on desktop 
     time.ticks_ms = lambda: int(time.time() * 1000)
     time.ticks_diff = lambda a, b: a - b
 
-import meshcore_manager as mm
-import meshcore_advert
-from meshcore_manager import MeshCoreManager as M
-from meshcore_channel import PUBLIC_CHANNEL
+import mcbadge_manager as mm
+import mcbadge_advert
+from mcbadge_manager import MeshCoreManager as M
+from mcbadge_channel import PUBLIC_CHANNEL
 
 REAL = 1796490000                            # a real time (2026-12-05)
 PUB = "ab" * 32
@@ -145,7 +145,7 @@ def test_clock_from_adverts_and_quiet_hours():
     _advert(m, 0xB2, 2, "rep", REAL + 1002)            # agrees
     _assert(abs(m.now_s() - (REAL + 1000)) <= 5, m.now_s())
     hour = time.localtime(m.now_s())[3]
-    _assert(m.in_quiet_hours() == mm.meshcore_settings.in_quiet_hours(22, 7, hour))
+    _assert(m.in_quiet_hours() == mm.mcbadge_settings.in_quiet_hours(22, 7, hour))
     up[0] += 4 * 86400
     _assert(m._clock.now(100, up[0]) is None, "not confirmed for three days")
     print("clock: ok")
@@ -186,9 +186,9 @@ def test_position_in_the_advert():
     _assert(m.set_setting("lat", "51,0234")[0] and m.set_setting("lon", "3.5")[0])
     _assert(m.position() == (51.0234, 3.5))
     _assert(m.set_setting("lat", "95")[0] is False and m.set_setting("lat", "x")[0] is False)
-    app = meshcore_advert.build_advert_appdata(1, "badge", lat=51.0234, lon=3.5)
-    payload = meshcore_advert.assemble_advert_payload(bytes(32), REAL, bytes(64), app)
-    adv = meshcore_advert.parse_advert(payload)
+    app = mcbadge_advert.build_advert_appdata(1, "badge", lat=51.0234, lon=3.5)
+    payload = mcbadge_advert.assemble_advert_payload(bytes(32), REAL, bytes(64), app)
+    adv = mcbadge_advert.parse_advert(payload)
     _assert(abs(adv["lat"] - 51.0234) < 1e-5 and abs(adv["lon"] - 3.5) < 1e-5)
     print("position: ok")
 

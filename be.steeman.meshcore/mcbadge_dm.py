@@ -2,7 +2,7 @@
 
 Hardware-independent and unit-testable off the badge under desktop CPython.  Encrypts /
 decrypts 1:1 text messages between two nodes using their X25519 shared secret (from
-meshcore_crypto.shared_secret).
+mcbadge_crypto.shared_secret).
 
 Wire format, verified against MeshCore source (src/Mesh.cpp createDatagram,
 src/Utils.cpp encryptThenMAC/MACThenDecrypt, src/helpers/BaseChatMesh.cpp
@@ -29,13 +29,13 @@ packet.py MC_Text/MC_SrcDest):
 
 The shared secret is the full 32-byte X25519 output: AES uses its first 16 bytes, the
 HMAC uses all 32 (PUB_KEY_SIZE).  Reuses the AES-128 + HMAC-SHA256 helpers from
-meshcore_channel so device (ucryptolib) and desktop (pure-Python) paths both interop.
+mcbadge_channel so device (ucryptolib) and desktop (pure-Python) paths both interop.
 """
 
 import hashlib
 import struct
 
-from meshcore_channel import (_aes_ecb_encrypt, _aes_ecb_decrypt, hmac_sha256,
+from mcbadge_channel import (_aes_ecb_encrypt, _aes_ecb_decrypt, hmac_sha256,
                               CIPHER_MAC_SIZE, CIPHER_BLOCK_SIZE)
 
 TXT_TYPE_PLAIN = 0
@@ -183,6 +183,8 @@ def _parse_path(pubkey, dst_hash, src_hash, pt):
     if len(pt) > i:
         extra_type = pt[i]
         i += 1
+        result["extra_type"] = extra_type
+        result["extra"] = bytes(pt[i:])         # a server's answer rides along here too
         if extra_type == PATH_EXTRA_ACK and len(pt) >= i + 4:
             result["ack_hash"] = bytes(pt[i:i + 4])   # match on the first 4 bytes
     return result

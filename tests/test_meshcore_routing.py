@@ -10,9 +10,9 @@ path[0] is the NEXT HOP, and each repeater that matches it pops itself off and f
 Getting the path byte wrong would silently send every DM into a black hole, so pin it here.
 """
 
-import meshcore_crypto as mc
-import meshcore_dm as dm
-from meshcore_packet import (MeshCorePacket, make_header, encode_path_len,
+import mcbadge_crypto as mc
+import mcbadge_dm as dm
+from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              ROUTE_TYPE_FLOOD, ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TXT_MSG)
 
 

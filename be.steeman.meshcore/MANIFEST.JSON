@@ -8,7 +8,7 @@
   "category": "communication",
   "activities": [
     {
-      "entrypoint": "meshcore.py",
+      "entrypoint": "mcbadge.py",
       "classname": "MeshCoreHome",
       "intent_filters": [
         {
@@ -20,7 +20,7 @@
   ],
   "services": [
     {
-      "entrypoint": "meshcore_boot_service.py",
+      "entrypoint": "mcbadge_boot_service.py",
       "classname": "MeshCoreBootService",
       "intent_filters": [
         {

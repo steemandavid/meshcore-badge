@@ -37,8 +37,8 @@ TIMEOUT = 90
 # a restart of the app starts it again.
 QUIET_SCRIPT = """
 try:
-    import meshcore_manager, time
-    m = meshcore_manager.MeshCoreManager.get_instance()
+    import mcbadge_manager, time
+    m = mcbadge_manager.MeshCoreManager.get_instance()
     m._running = False
     time.sleep(0.4)          # let the worker leave its loop before the first copy
     print('radio worker stopped for the deploy')
@@ -215,7 +215,7 @@ def main():
             problems = verify(port, appdir, files)
     elif not problems:
         # No reboot: the old code keeps running, so give it its worker back if the service is on.
-        mpremote(port, "exec", "import meshcore_manager as mm\n"
+        mpremote(port, "exec", "import mcbadge_manager as mm\n"
                   "m = mm.MeshCoreManager.get_instance()\n"
                   "if m.is_service_enabled():\n    m.start()")
     if problems:

@@ -1,4 +1,4 @@
-"""Desktop CPython tests for meshcore_radio.
+"""Desktop CPython tests for mcbadge_radio.
 
 Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_radio.py
 
@@ -8,8 +8,8 @@ a wrong unit is a silently detuned radio rather than a crash.  Fakes standing in
 drivers let the translation be checked now.
 """
 
-import meshcore_radio
-from meshcore_radio import (
+import mcbadge_radio
+from mcbadge_radio import (
     adapt, consts, is_legacy, lock_acquire, lock_holder, lock_release,
     status_name, to_lora_cfg,
 )
@@ -186,7 +186,7 @@ def test_unknown_attributes_fall_through_to_the_chip():
 
 # --- begin() / lora_cfg translation ------------------------------------------------ #
 
-# Mirrors MESHCORE_RADIO in meshcore_manager, which cannot be imported off-badge (it pulls
+# Mirrors MESHCORE_RADIO in mcbadge_manager, which cannot be imported off-badge (it pulls
 # in machine/mpos). Keep in step with it -- a drift here detunes the radio silently.
 MESHCORE_RADIO = dict(
     freq=869.618, bw=62.5, sf=8, cr=8, syncWord=0x12, preambleLength=16,
@@ -317,7 +317,7 @@ def test_a_throwing_framework_lock_does_not_brick_the_app():
 
 def test_module_imports_nothing_hardware_specific_at_load():
     # The whole point of keeping this module import-clean: CI runs it off-badge.
-    src = open(meshcore_radio.__file__).read()
+    src = open(mcbadge_radio.__file__).read()
     for bad in ("\nimport mpos", "\nfrom mpos", "\nimport lvgl",
                 "\nfrom drivers", "\nimport machine"):
         _assert(bad not in src, bad)

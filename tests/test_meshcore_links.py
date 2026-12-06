@@ -9,9 +9,9 @@ parsed slightly wrong does not fail loudly: the channel just stays silent on one
 
 import binascii
 
-import meshcore_advert as ma
-import meshcore_channel as mc
-from meshcore_channel import Channel, encode_group_text, decode_group_text
+import mcbadge_advert as ma
+import mcbadge_channel as mc
+from mcbadge_channel import Channel, encode_group_text, decode_group_text
 
 
 def _assert(c, m=""):

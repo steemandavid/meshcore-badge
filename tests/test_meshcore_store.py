@@ -6,7 +6,7 @@ Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_store.py
 import os
 import tempfile
 
-import meshcore_store as ms
+import mcbadge_store as ms
 
 
 def _assert(c, m=""):

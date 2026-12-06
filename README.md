@@ -45,6 +45,15 @@ Wire-compatible with real MeshCore nodes. Protocol logic is pure-Python and unit
 nodes that do (two that have to agree); until then the chat shows no times and retention does
 not count.
 
+## Why the modules are called `mcbadge_*`
+
+MicroPythonOS resolves an app's modules by their bare name, across all installed apps. The
+upstream app (`org.fri3d.meshcore`) and this one used to have modules with the same names
+(`meshcore_manager`, ...), so whichever app's service imported first decided which code both
+apps got: on one boot this app's boot service was handed the upstream manager, read *its*
+preferences, and concluded that the radio service was off. Every module of this app therefore
+has a name of its own.
+
 ## Controls
 
 The app is made for the joystick and the buttons first, and every control is also a real button,
@@ -110,20 +119,22 @@ import mpos; print(mpos.io_expander.version)   # want (2, 0, 2) or newer
 be.steeman.meshcore/          # the app payload — exactly what ships in the .mpk
   MANIFEST.JSON              # app manifest (launcher activity + boot_completed service)
   icon_64x64.png            # the app icon (also what BadgeHub shows)
-  meshcore.py               # UI (activities)
-  meshcore_manager.py       # radio owner + background service (singleton)
-  meshcore_packet.py        # packet parse/serialize
-  meshcore_channel.py       # group-channel codec (AES-128 + HMAC)
-  meshcore_crypto.py        # Ed25519 / X25519 (pure-Python)
-  meshcore_advert.py        # advert parse/build + share URIs
-  meshcore_dm.py            # direct-message + ack codec
-  meshcore_version.py       # minimum badge firmware + version comparison
-  meshcore_settings.py      # the user settings: defaults, validation (pure Python)
-  meshcore_presets.py       # MeshCore radio presets, time on air (pure Python)
-  meshcore_store.py         # chat histories as JSON files, written atomically (pure Python)
-  meshcore_advert.py        # advert parse/build, contact and channel share URIs
-  meshcore_ui.py            # shared UI building blocks (rows, dialogs, chat rendering)
-  meshcore_boot_service.py  # boot_completed service (starts the radio if enabled)
+  mcbadge.py                # UI (activities)
+  mcbadge_chat.py           # one conversation: channels and DMs
+  mcbadge_ui.py             # shared UI building blocks (rows, dialogs)
+  mcbadge_manager.py        # radio owner + background service (singleton)
+  mcbadge_req.py            # requests to repeaters and room servers (login, status)
+  mcbadge_packet.py         # packet parse/serialize
+  mcbadge_channel.py        # group-channel codec (AES-128 + HMAC)
+  mcbadge_crypto.py         # Ed25519 / X25519 (pure-Python)
+  mcbadge_advert.py         # advert parse/build + share URIs
+  mcbadge_dm.py             # direct-message + ack codec
+  mcbadge_clock.py          # the real time, learned from adverts
+  mcbadge_settings.py       # the user settings: defaults and validation
+  mcbadge_presets.py        # MeshCore radio presets, time on air
+  mcbadge_store.py          # chat histories as JSON files, written atomically
+  mcbadge_version.py        # minimum badge firmware + version comparison
+  mcbadge_boot_service.py   # boot_completed service (starts the radio if enabled)
   fonts/                    # Archivo Narrow (OFL), the chat font — see below
 tests/                      # off-badge unit tests (desktop CPython)
 build_mpk.py                # build the .mpk locally (no external deps)
@@ -158,8 +169,8 @@ python3 tools/check_app.py be.steeman.meshcore --slug be.steeman.meshcore
 ```
 
 Both run in CI on every push (`.github/workflows/ci.yml`), and the release is gated on them.
-`check_app.py` covers what the tests cannot: `meshcore.py`, `meshcore_manager.py` and
-`meshcore_boot_service.py` import `lvgl`/`mpos`, so nothing off-badge can import them -- it
+`check_app.py` covers what the tests cannot: `mcbadge.py`, `mcbadge_manager.py` and
+`mcbadge_boot_service.py` import `lvgl`/`mpos`, so nothing off-badge can import them -- it
 compiles them, and checks the manifest's entrypoints/classnames, the icon, and that the
 fullname matches the folder (and the BadgeHub slug). It also fails on a name that is used but
 never defined, on string methods this MicroPython lacks (`str.isalnum`, ...), and on

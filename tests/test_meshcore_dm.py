@@ -1,19 +1,19 @@
-"""Desktop CPython tests for meshcore_dm (direct-message codec).
+"""Desktop CPython tests for mcbadge_dm (direct-message codec).
 
 Run:  python3 test_meshcore_dm.py
 
 Validates the DM wire format against the MeshCore spec: the AES-128-ECB cipher is already
 covered by test_meshcore_channel (NIST-vector-checked), so here we KAT the HMAC primitive
 (RFC 4231), then exercise the full encrypt-then-MAC / MAC-then-decrypt round trip using
-real X25519 shared secrets from meshcore_crypto, plus structural + failure cases.
+real X25519 shared secrets from mcbadge_crypto, plus structural + failure cases.
 """
 
 import hashlib
 import struct
 
-import meshcore_crypto as mc
-import meshcore_dm as dm
-from meshcore_channel import hmac_sha256
+import mcbadge_crypto as mc
+import mcbadge_dm as dm
+from mcbadge_channel import hmac_sha256
 
 
 def _assert(c, m=""):

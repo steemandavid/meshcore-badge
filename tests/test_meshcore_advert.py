@@ -1,17 +1,17 @@
-"""Desktop CPython tests for meshcore_advert.
+"""Desktop CPython tests for mcbadge_advert.
 
 Run:  python3 test_meshcore_advert.py
 """
 
 import struct
 
-from meshcore_advert import (
+from mcbadge_advert import (
     parse_advert, ADV_TYPE_CHAT, ADV_TYPE_REPEATER,
     ADV_LATLON_MASK, ADV_NAME_MASK,
     build_advert_appdata, advert_signed_message, assemble_advert_payload,
     contact_share_uri,
 )
-import meshcore_crypto as mc
+import mcbadge_crypto as mc
 
 
 def _assert(c, m=""):

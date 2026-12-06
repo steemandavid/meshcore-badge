@@ -1,9 +1,9 @@
-"""Desktop CPython tests for meshcore_version.
+"""Desktop CPython tests for mcbadge_version.
 
 Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_version.py
 """
 
-from meshcore_version import (
+from mcbadge_version import (
     MIN_CH32_FW, MIN_MPOS_RELEASE,
     parse_release, at_least, format_version,
 )

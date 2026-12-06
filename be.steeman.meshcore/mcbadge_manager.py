@@ -8,7 +8,7 @@
 #
 # Data model (all lvgl-free; UI subscribes via add_subscriber and marshals to LVGL):
 #   - nodes     : neighbors/repeaters learned from ADVERT packets (UNVERIFIED -- Ed25519
-#                 signatures are not checked; see meshcore_advert.py)
+#                 signatures are not checked; see mcbadge_advert.py)
 #   - channels  : public group channels (default "Public" + user-added), Channel objects
 #   - messages  : per-channel chat history (public group text, decoded)
 #   - packets   : raw parsed-packet log (debug)
@@ -23,30 +23,32 @@ except Exception as e:
     print("MeshCoreManager: simulation mode (no machine.Pin): %s" % e)
     simulation_mode = True
 
-from meshcore_packet import (MeshCorePacket, make_header, encode_path_len,
+from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              ROUTE_TYPE_FLOOD, ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_GRP_TXT,
                              PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_PATH,
-                             PAYLOAD_TYPE_ACK)
-from meshcore_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
-from meshcore_advert import (parse_advert, build_advert_appdata, advert_signed_message,
+                             PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_REQ,
+                             PAYLOAD_TYPE_ANON_REQ)
+from mcbadge_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
+from mcbadge_advert import (parse_advert, build_advert_appdata, advert_signed_message,
                              assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES,
                              contact_share_uri, channel_share_uri, parse_channel_uri,
                              normalize_channel_key)
 # Import siblings at module load (while the app dir is on sys.path) and reference them by
-# attribute later. A lazy `from meshcore_crypto import ...` inside a function runs after the
+# attribute later. A lazy `from mcbadge_crypto import ...` inside a function runs after the
 # app dir has left sys.path and fails on MicroPython ("no module named ..."); an attribute
 # access on the already-imported module cannot.
-import meshcore_crypto   # noqa: F401
-import meshcore_dm       # noqa: F401
-import meshcore_radio    # noqa: F401
-import meshcore_version  # noqa: F401
-import meshcore_settings  # noqa: F401
-import meshcore_presets   # noqa: F401
-import meshcore_store     # noqa: F401
-import meshcore_clock    # noqa: F401
+import mcbadge_crypto   # noqa: F401
+import mcbadge_dm       # noqa: F401
+import mcbadge_radio    # noqa: F401
+import mcbadge_version  # noqa: F401
+import mcbadge_settings  # noqa: F401
+import mcbadge_presets   # noqa: F401
+import mcbadge_store     # noqa: F401
+import mcbadge_clock    # noqa: F401
+import mcbadge_req      # noqa: F401
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
-# meshcore_presets). This is the default: EU/UK (Narrow), the MeshCore configuration used in
+# mcbadge_presets). This is the default: EU/UK (Narrow), the MeshCore configuration used in
 # Belgium, and what v0.6.0 had compiled in.
 MESHCORE_RADIO = dict(
     freq=869.618, bw=62.5, sf=8,
@@ -132,9 +134,9 @@ HIST_FLUSH_MS = 5000    # channel histories are written at most this often (flas
 # command or data bytes. That is what silences the chip (status 0x00) and leaves its RX timeout
 # flag set; on a badge it happened every few minutes. So screen refreshes are stopped around
 # every radio transaction, and a refresh that was already queued is given time to finish first.
-# 12 ms removed every radio reset but left a latched RX timeout about every 12 minutes;
-# 30 ms is being measured against that (a full redraw with its flush takes longer than 12 ms).
-DISPLAY_SETTLE_MS = 30
+# 12 ms removed every radio reset. 30 ms was measured too and did no better (8 latched RX
+# timeout flags in 34 min against 4 in 48), so the remainder is not a queued refresh.
+DISPLAY_SETTLE_MS = 12
 TX_DELAY_MIN_MS = 250
 TX_DELAY_MAX_MS = 500
 LED_MS = 3000           # how long a message lights the LEDs
@@ -201,7 +203,7 @@ DEFAULT_CHANNEL = "fri3dcamp"
 
 # Set by the UI module (meshcore.py): INTENT_FACTORY(kind, key) -> Intent, or None. A
 # notification carries it so that tapping it opens the conversation it is about. The manager
-# used to try "from meshcore import DMChatActivity" here, which on the badge imported a second
+# used to try "from mcbadge import DMChatActivity" here, which on the badge imported a second
 # copy of the whole UI module at best, and failed at worst.
 INTENT_FACTORY = None
 
@@ -280,6 +282,7 @@ class MeshCoreManager:
         self._silent_tx = 0                      # transmits refused because the chip was silent
         self._rx_timeouts = 0                    # RX timeout flags found latched, and cleared
         self._display_paused = False             # screen refreshes are stopped by us right now
+        self._managed = {}                       # servers we logged in to: pubkey_hex -> dict
         self._dirty_channels = set()              # channel names with unsaved history
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
@@ -287,9 +290,9 @@ class MeshCoreManager:
         self._load_channels()
         self._seed_default_channels()
         self._load_contacts()
-        self._settings = meshcore_settings.Settings(self._prefs())
-        self._store = meshcore_store.Store(self._history_dir())
-        self._clock = meshcore_clock.Clock()   # the real time, learned from adverts
+        self._settings = mcbadge_settings.Settings(self._prefs())
+        self._store = mcbadge_store.Store(self._history_dir())
+        self._clock = mcbadge_clock.Clock()   # the real time, learned from adverts
         self._next_retention_ms = None         # when apply_retention() last ran (ticks)
         self._load_channel_histories()
         self.apply_retention()
@@ -337,7 +340,7 @@ class MeshCoreManager:
         r = self._settings.radio()
         title = self.get_setting("preset")
         return {"preset": title, "custom": title is None,
-                "description": meshcore_presets.describe(r), "power": r.get("power")}
+                "description": mcbadge_presets.describe(r), "power": r.get("power")}
 
     def radio(self):
         """The radio parameters in use as a dict {"freq", "sf", "bw", "cr", "power"}."""
@@ -367,7 +370,7 @@ class MeshCoreManager:
         return self._settings.get("max_messages")
 
     def _radio_kwargs(self):
-        return meshcore_presets.radio_kwargs(self._settings.radio())
+        return mcbadge_presets.radio_kwargs(self._settings.radio())
 
     def get_quick_messages(self):
         return list(self.get_setting("quick_messages"))
@@ -520,7 +523,7 @@ class MeshCoreManager:
         other hardware, desktop simulation -- there is nothing to check and nothing to warn
         about, so report supported.
 
-        See meshcore_version for what the minimum is and why.
+        See mcbadge_version for what the minimum is and why.
         """
         try:
             from mpos import DeviceInfo
@@ -539,7 +542,7 @@ class MeshCoreManager:
             # "too old" -- do not nag on evidence we do not have.
             print("MeshCoreManager: could not read coprocessor version:", repr(e))
             return (None, True)
-        return (version, meshcore_version.at_least(version, meshcore_version.MIN_CH32_FW))
+        return (version, mcbadge_version.at_least(version, mcbadge_version.MIN_CH32_FW))
 
     def apply_compat_autodisable(self):
         """Once, on a badge whose coprocessor is too old: turn the radio service off.
@@ -588,8 +591,8 @@ class MeshCoreManager:
             self._compat_autodisabled = True
             print("MeshCoreManager: radio service turned OFF -- coprocessor firmware %s is "
                   "below %s (see MicroPythonOS#224)"
-                  % (meshcore_version.format_version(version),
-                     meshcore_version.format_version(meshcore_version.MIN_CH32_FW)))
+                  % (mcbadge_version.format_version(version),
+                     mcbadge_version.format_version(mcbadge_version.MIN_CH32_FW)))
         return was_enabled
 
     def was_compat_autodisabled(self):
@@ -687,7 +690,7 @@ class MeshCoreManager:
         Returns the 32-byte public key, or None on failure.
         """
         try:
-            pub, prv = meshcore_crypto.generate_keypair()
+            pub, prv = mcbadge_crypto.generate_keypair()
         except Exception as e:
             print("MeshCore: keygen failed:", repr(e))
             return None
@@ -778,7 +781,7 @@ class MeshCoreManager:
                 "public_key": binascii.hexlify(pub).decode(),
                 "private_key": binascii.hexlify(prv).decode(),
             }
-            meshcore_store.atomic_write(path, ujson.dumps(data))
+            mcbadge_store.atomic_write(path, ujson.dumps(data))
             print("MeshCore: identity backed up to", path)
             return (True, path)
         except Exception as e:
@@ -803,7 +806,7 @@ class MeshCoreManager:
                                             lat=pos[0] if pos else None,
                                             lon=pos[1] if pos else None)
             message = advert_signed_message(pub, ts, app_data)
-            signature = meshcore_crypto.sign(prv, message)     # ~2s, radio still receiving
+            signature = mcbadge_crypto.sign(prv, message)     # ~2s, radio still receiving
             payload = assemble_advert_payload(pub, ts, signature, app_data)
         except Exception as e:
             print("MeshCore: advert build failed:", repr(e))
@@ -1171,9 +1174,9 @@ class MeshCoreManager:
         # at once; on 0.17.x nothing arbitrates and it always succeeds. Bail out *before*
         # the CH32 reset -- resetting a radio another app is mid-transaction on is exactly
         # the collision the lock exists to prevent.
-        if not meshcore_radio.lock_acquire("meshcore"):
+        if not mcbadge_radio.lock_acquire("meshcore"):
             print("MeshCoreManager: LoRa held by %s, not starting radio"
-                  % (meshcore_radio.lock_holder(),))
+                  % (mcbadge_radio.lock_holder(),))
             return False
         # One CH32 reset per bring-up, not one per attempt. Every reset is two consecutive
         # writes to the coprocessor's config register, which is the pattern that can crash
@@ -1189,7 +1192,7 @@ class MeshCoreManager:
             # adapt(): the board decides which driver class radioChip is, and the upstream
             # one (MicroPythonOS#229) renames every method. Returns it untouched on the
             # driver 0.17.x ships, so this costs nothing today.
-            self._radio = meshcore_radio.adapt(LoRaManager.radioChip)
+            self._radio = mcbadge_radio.adapt(LoRaManager.radioChip)
             state = self._radio.begin(**self._radio_kwargs())
             print("MeshCoreManager: begin state=%s (attempt %d)" % (state, attempt))
             if state == 0:
@@ -1233,7 +1236,7 @@ class MeshCoreManager:
             # cannot start its radio would hold the claim against every other LoRa app.
             # Harmless when we never got the claim: release() ignores a non-holder.
             if not ok:
-                meshcore_radio.lock_release("meshcore")
+                mcbadge_radio.lock_release("meshcore")
         # warm per-contact shared secrets off the UI/RX path (avoids the first-DM freeze/stall)
         self._spawn_secret_precompute()
 
@@ -1274,7 +1277,7 @@ class MeshCoreManager:
             # it: this is the cross-app claim from _bring_up_radio, not the intra-app
             # _radio_lock above, and releasing it early would let another app start driving
             # the radio while we were still sleeping it.
-            meshcore_radio.lock_release("meshcore")
+            mcbadge_radio.lock_release("meshcore")
         self._flush_dirty_history()   # persist any coalesced DM history before going idle
         self._flush_channels()
         print("MeshCoreManager: stopped")
@@ -1330,7 +1333,7 @@ class MeshCoreManager:
                 return False
         except Exception:
             pass  # pin read unavailable -> fall through to the SPI status check
-        rc = meshcore_radio.consts(self._radio)
+        rc = mcbadge_radio.consts(self._radio)
         got = False
         paused = self._quiet_display()
         self._radio_lock.acquire()
@@ -1346,7 +1349,7 @@ class MeshCoreManager:
                     got = True
                 else:
                     print("MeshCoreManager: recv err=%s"
-                          % meshcore_radio.status_name(self._radio, err))
+                          % mcbadge_radio.status_name(self._radio, err))
             else:
                 # DIO1 high but no RX_DONE (unexpected): clear and re-arm so we don't spin.
                 self._radio.clearIrqStatus()
@@ -1692,6 +1695,8 @@ class MeshCoreManager:
             pass
         elif pkt.payload_type == PAYLOAD_TYPE_ACK and self._handle_ack(pkt):
             pass
+        elif pkt.payload_type == PAYLOAD_TYPE_RESPONSE and self._handle_response(pkt):
+            pass
         else:
             summary = pkt.summary()
             print("MeshCore packet #%d: %s  hex=%s" % (self._count, summary, msg.hex()))
@@ -1866,7 +1871,7 @@ class MeshCoreManager:
         try:
             import binascii
             pub = binascii.unhexlify(pub_hex.encode())
-            sec = meshcore_crypto.shared_secret(prv, pub)
+            sec = mcbadge_crypto.shared_secret(prv, pub)
             node["secret"] = sec
             return sec
         except Exception as e:
@@ -1888,7 +1893,7 @@ class MeshCoreManager:
         if not candidates:
             return False  # sender isn't a contact -> ignore (add them first to chat)
         try:
-            got = meshcore_dm.decode_dm(pkt.payload, self_hash, candidates)
+            got = mcbadge_dm.decode_dm(pkt.payload, self_hash, candidates)
         except Exception as e:
             print("MeshCore: dm decode error:", repr(e))
             return False
@@ -1987,7 +1992,7 @@ class MeshCoreManager:
         if secret is None:
             return
         ack6 = bytes(got["ack_hash"]) + bytes([0, self._rand_byte()])
-        payload = meshcore_dm.build_path_ack(secret, got["src_hash"], pub[0],
+        payload = mcbadge_dm.build_path_ack(secret, got["src_hash"], pub[0],
                                              pkt.path, pkt.path_len_raw, ack6)
         out = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_PATH),
                              encode_path_len(0), b"", payload)
@@ -2004,11 +2009,11 @@ class MeshCoreManager:
             return False
         if pkt.payload[0] != (self_hash & 0xFF):
             return False
-        candidates = self._contact_candidates(pkt.payload[1])
+        candidates = self._contact_candidates(pkt.payload[1]) or self._server_candidates()
         if not candidates:
             return False
         try:
-            dec = meshcore_dm.decode_path(pkt.payload, self_hash, candidates)
+            dec = mcbadge_dm.decode_path(pkt.payload, self_hash, candidates)
         except Exception as e:
             print("MeshCore: path decode error:", repr(e))
             return False
@@ -2017,6 +2022,9 @@ class MeshCoreManager:
         self._learn_path(dec)
         if dec.get("ack_hash"):
             self._mark_delivered(dec["ack_hash"])
+        if dec.get("extra_type") == mcbadge_req.PATH_EXTRA_RESPONSE and dec.get("extra"):
+            # a server's answer to a request of ours that reached it by flood
+            self._answer_in_path(dec)
         return True
 
     def _learn_path(self, dec):
@@ -2065,7 +2073,7 @@ class MeshCoreManager:
 
     def _handle_ack(self, pkt):
         """A bare ACK packet (direct-routed) -> mark the matching sent DM delivered."""
-        ack = meshcore_dm.decode_ack(pkt.payload)
+        ack = mcbadge_dm.decode_ack(pkt.payload)
         if ack is None:
             return False
         return self._mark_delivered(ack)
@@ -2213,7 +2221,7 @@ class MeshCoreManager:
         expected ack, which is hashed over the flags byte) fresh, so repeaters will actually
         re-flood it. Every attempt's ack stays registered: a late ack for an earlier attempt
         still proves delivery."""
-        payload, expected_ack = meshcore_dm.encode_dm(
+        payload, expected_ack = mcbadge_dm.encode_dm(
             rec["secret"], rec["pub"], rec["dst_hash"], rec["text"], rec["ts"],
             attempt=rec["attempt"])
         route, path_raw, path = self._route(self._contacts.get(rec["pubkey"]))
@@ -2541,7 +2549,7 @@ class MeshCoreManager:
         """LoRa time-on-air (ms) for the radio parameters in use (preset or custom): used to
         blind-wait a TX to completion without touching SPI (see _transmit)."""
         r = self._settings.radio()
-        return meshcore_presets.time_on_air_ms(payload_len, r["sf"], r["bw"], r["cr"],
+        return mcbadge_presets.time_on_air_ms(payload_len, r["sf"], r["bw"], r["cr"],
                                                preamble=16, crc=True)
 
     def _transmit(self, raw):
@@ -2586,7 +2594,7 @@ class MeshCoreManager:
                 self._rf_sw.value(0)
             _, result = self._radio.send(raw)   # non-blocking: returns immediately
             print("MeshCoreManager: TX result %s"
-                  % meshcore_radio.status_name(self._radio, result))
+                  % mcbadge_radio.status_name(self._radio, result))
             # The chip is on its own now: no SPI until the airtime is over, so the screen may
             # refresh again during the wait (almost a second per packet).
             self._unquiet_display(paused)
@@ -2652,7 +2660,7 @@ class MeshCoreManager:
             now = self.now_s()
             if now is None:
                 return False
-            return meshcore_settings.in_quiet_hours(self.get_setting("quiet_start"),
+            return mcbadge_settings.in_quiet_hours(self.get_setting("quiet_start"),
                                                     self.get_setting("quiet_end"),
                                                     time.localtime(now)[3])
         except Exception:
@@ -2739,7 +2747,7 @@ class MeshCoreManager:
             if not days:
                 continue
             msgs = self._messages[name]
-            keep = [m for m in msgs if not meshcore_clock.is_real(m.get("ts"))
+            keep = [m for m in msgs if not mcbadge_clock.is_real(m.get("ts"))
                     or m["ts"] >= now_s - days * 86400]
             if len(keep) != len(msgs):
                 self._messages[name] = keep
@@ -2749,7 +2757,7 @@ class MeshCoreManager:
         if days:
             for pub in list(self._dm_messages):
                 msgs = self._dm_messages[pub]
-                keep = [m for m in msgs if not meshcore_clock.is_real(m.get("ts"))
+                keep = [m for m in msgs if not mcbadge_clock.is_real(m.get("ts"))
                         or m["ts"] >= now_s - days * 86400]
                 if len(keep) != len(msgs):
                     self._dm_messages[pub] = keep
@@ -2843,9 +2851,9 @@ class MeshCoreManager:
                 "channels": [{"name": c.name, "psk": c.psk_b64} for c in self._channels
                              if c.name != PUBLIC_CHANNEL.name],
                 "channel_opts": self._prefs().get_dict("channel_opts", {}) or {},
-                "settings": {name: self.get_setting(name) for name in meshcore_settings.DEFAULTS},
+                "settings": {name: self.get_setting(name) for name in mcbadge_settings.DEFAULTS},
             }
-            meshcore_store.atomic_write(path, json.dumps(data))
+            mcbadge_store.atomic_write(path, json.dumps(data))
             print("MeshCore: config exported to", path)
             return (True, path)
         except Exception as e:
@@ -2889,7 +2897,7 @@ class MeshCoreManager:
                 for key, v in (value or {}).items():
                     self.set_channel_opt(name, key, v)
             for name, value in (data.get("settings") or {}).items():
-                if name in meshcore_settings.DEFAULTS and self.set_setting(name, value)[0]:
+                if name in mcbadge_settings.DEFAULTS and self.set_setting(name, value)[0]:
                     changed += 1
             print("MeshCore: config imported from %s: %d added, %d settings, %d skipped"
                   % (path, added, changed, skipped))
@@ -2944,6 +2952,231 @@ class MeshCoreManager:
             return (True, "node %02x, %s" % (pub[0], data.get("name") or ""))
         except Exception as e:
             print("MeshCore: identity import error:", repr(e))
+            return (False, str(e))
+
+    # --- servers: repeaters and room servers (F-RP-1..3, F-RM-*) ------------- #
+    def server(self, pubkey_hex):
+        """What we know about a server node we deal with, or None."""
+        return self._managed.get(pubkey_hex)
+
+    def _server_candidates(self):
+        """(pubkey, secret) for every server we derived a shared key with."""
+        out = []
+        for pub_hex, e in self._managed.items():
+            if e.get("secret") is not None:
+                other = self._unhex(pub_hex)
+                if other:
+                    out.append((other, e["secret"]))
+        return out
+
+    def _server_entry(self, pubkey_hex):
+        e = self._managed.get(pubkey_hex)
+        if e is None:
+            node = self._nodes.get(pubkey_hex) or self._contacts.get(pubkey_hex) or {}
+            e = {"pubkey": pubkey_hex, "id": pubkey_hex[:2],
+                 "name": node.get("name") or pubkey_hex[:2], "type": node.get("type"),
+                 "secret": None, "perms": 0, "admin": False, "role": "not logged in",
+                 "path": None, "path_raw": 0, "pending": [], "await": None, "last_ts": 0,
+                 "stats": None, "owner": None, "raw": None, "last": None}
+            self._managed[pubkey_hex] = e
+        return e
+
+    @staticmethod
+    def _next_ts(entry):
+        """A timestamp for a packet to this server: the real time when we know it, and always
+        higher than the last one (the server refuses a login with an older timestamp)."""
+        import time
+        ts = MeshCoreManager.get_instance().now_s() or int(time.time())
+        ts = max(ts, (entry.get("last_ts") or 0) + 1)
+        entry["last_ts"] = ts
+        return ts
+
+    def _send_server_packet(self, e, payload_type, payload):
+        """To a server: along the route it taught us if any, else flooded."""
+        path = e.get("path")
+        if path:
+            route, path_raw = ROUTE_TYPE_DIRECT, (e.get("path_raw") or len(path))
+        else:
+            route, path_raw, path = ROUTE_TYPE_FLOOD, encode_path_len(0), b""
+        pkt = MeshCorePacket(make_header(route, payload_type), path_raw, path, payload)
+        try:
+            self._remember(pkt.packet_hash())   # de-dupe a repeater's echo
+        except Exception:
+            pass
+        self._enqueue_tx(pkt.to_bytes())
+
+    def server_login(self, pubkey_hex, password):
+        """Log in to a repeater or room server with a password (ANON_REQ). Returns (ok, err).
+
+        Deriving the shared key takes about 0.6 s on the badge: call it off the UI thread.
+        A server that refuses the password answers nothing at all: the state stays
+        "not logged in" (see `server`, key "await")."""
+        pub, prv = self.get_identity()
+        other = self._unhex(pubkey_hex)
+        if pub is None:
+            return (False, "no identity")
+        if not other or len(other) != 32:
+            return (False, "not a valid public key")
+        problem = self._tx_ready()
+        if problem:
+            return (False, problem)
+        try:
+            secret = mcbadge_crypto.shared_secret(prv, other)
+        except Exception as e:
+            return (False, str(e))
+        e = self._server_entry(pubkey_hex)
+        e["secret"] = secret
+        ts = self._next_ts(e)
+        e["await"] = ("login", ts)
+        payload = mcbadge_req.encode_login(secret, pub, other[0], ts, password)
+        self._send_server_packet(e, PAYLOAD_TYPE_ANON_REQ, payload)
+        print("MeshCore: login sent to %s" % (e.get("name") or pubkey_hex[:2]))
+        self._notify("server", (pubkey_hex, "login-sent"))
+        return (True, None)
+
+    def server_request(self, pubkey_hex, req_type, data=b""):
+        """Ask something of a server we are logged in to. Returns (ok, err)."""
+        e = self._managed.get(pubkey_hex)
+        pub, _ = self.get_identity()
+        if e is None or e.get("secret") is None or pub is None:
+            return (False, "log in first")
+        problem = self._tx_ready()
+        if problem:
+            return (False, problem)
+        ts = self._next_ts(e)
+        e["pending"] = (e.get("pending") or [])[-7:] + [(ts, req_type)]
+        payload = mcbadge_req.encode_req(e["secret"], pub, e["id"] and int(e["id"], 16),
+                                           ts, req_type, data)
+        self._send_server_packet(e, PAYLOAD_TYPE_REQ, payload)
+        return (True, None)
+
+    def _handle_response(self, pkt):
+        """A RESPONSE packet addressed to us, from a server we logged in to."""
+        self_hash = self.node_id()
+        if self_hash is None or len(pkt.payload) < 2:
+            return False
+        got = mcbadge_req.decode_envelope(pkt.payload, self_hash, self._server_candidates())
+        if not got:
+            return False
+        return self._dispatch_response(got[0].hex(), got[1])
+
+    def _answer_in_path(self, dec):
+        pub_hex = dec["pubkey"].hex()
+        e = self._managed.get(pub_hex)
+        if e is None:
+            return
+        path = dec.get("path") or b""
+        if path and not e.get("path"):
+            # the route our flooded request took: the next one can go along it directly
+            e["path"] = path
+            e["path_raw"] = dec.get("path_len_raw", len(path))
+            print("MeshCore: learned route to %s (%d hop%s)" % (
+                e.get("name") or pub_hex[:2], len(path), "" if len(path) == 1 else "s"))
+        self._dispatch_response(pub_hex, dec["extra"])
+
+    def _dispatch_response(self, pub_hex, pt):
+        """A server answered. Which question, is told by the timestamp it echoes (or, right
+        after a login, by there being a login to answer)."""
+        import struct
+        e = self._managed.get(pub_hex)
+        if e is None or len(pt) < 5:
+            return False
+        if e.get("await"):
+            what = e["await"][0]
+            e["await"] = None
+            if what == "login":
+                d = mcbadge_req.parse_login_reply(pt)
+                if d is None:
+                    return False
+                e["admin"] = d["is_admin"]
+                e["perms"] = d["permissions"]
+                e["fw_level"] = d["firmware_level"]
+                e["role"] = mcbadge_req.permissions_text(d["permissions"], d["is_admin"])
+                e["last"] = "login"
+                print("MeshCore: logged in to %s as %s" % (e.get("name") or pub_hex[:2], e["role"]))
+                self._notify("server", (pub_hex, "login"))
+                return True
+        ts = struct.unpack_from("<I", pt, 0)[0]
+        kind = None
+        for i, (t, req) in enumerate(e.get("pending") or []):
+            if t == ts:
+                kind = req
+                e["pending"] = e["pending"][:i] + e["pending"][i + 1:]
+                break
+        if kind == mcbadge_req.REQ_GET_STATUS:
+            e["stats"] = mcbadge_req.parse_stats(pt)
+            e["last"] = "stats"
+        elif kind == mcbadge_req.REQ_GET_OWNER:
+            e["owner"] = mcbadge_req.parse_owner(pt)
+            e["last"] = "owner"
+        else:
+            e["raw"] = {"ts": ts, "req": kind, "data": pt[4:]}
+            e["last"] = "raw"
+        print("MeshCore: %s answered %s" % (e.get("name") or pub_hex[:2], e["last"]))
+        self._notify("server", (pub_hex, e["last"]))
+        return True
+
+    # --- remembering a server password, sealed ------------------------------ #
+    def _seal_key(self):
+        """A key for sealed settings, derived from this node's private key: the sealed text is
+        of no use anywhere but on the badge that sealed it."""
+        import hashlib
+        _, prv = self.get_identity()
+        if prv is None:
+            return None
+        return hashlib.sha256(b"meshcore-badge sealed v1" + bytes(prv)).digest()
+
+    def seal(self, text):
+        key = self._seal_key()
+        if key is None:
+            return None
+        import binascii
+        try:
+            return binascii.b2a_base64(mcbadge_dm.encrypt_then_mac(key, text.encode("utf-8"))).decode().strip()
+        except Exception as e:
+            print("MeshCore: seal error:", repr(e))
+            return None
+
+    def unseal(self, blob):
+        key = self._seal_key()
+        if not blob or key is None:
+            return None
+        import binascii
+        try:
+            pt = mcbadge_dm.mac_then_decrypt(key, binascii.a2b_base64(blob.encode() if isinstance(blob, str) else blob))
+        except Exception:
+            return None
+        if pt is None:
+            return None
+        nul = pt.find(b"\x00")
+        return (pt if nul < 0 else pt[:nul]).decode("utf-8", "replace")
+
+    def remember_server_password(self, pubkey_hex, password):
+        """Keep a server's password, sealed (F-RP-1). Returns (ok, err)."""
+        blob = self.seal(password or "")
+        if blob is None:
+            return (False, "no identity to seal it with")
+        return self._put_dict_item("server_pw", pubkey_hex, blob)
+
+    def server_password(self, pubkey_hex):
+        return self.unseal((self._get_dict("server_pw") or {}).get(pubkey_hex))
+
+    def _get_dict(self, key):
+        try:
+            return self._prefs().get_dict(key, {}) or {}
+        except Exception:
+            return {}
+
+    def _put_dict_item(self, key, item, value):
+        try:
+            p = self._prefs()
+            d = dict(p.get_dict(key, {}) or {})
+            d[item] = value
+            ed = p.edit()
+            ed.put_dict(key, d)
+            ed.commit()
+            return (True, None)
+        except Exception as e:
             return (False, str(e))
 
     # --- accessors (UI) ----------------------------------------------------- #
@@ -3019,7 +3252,7 @@ class MeshCoreManager:
         def advert(pk0, flags, name):
             pk = bytes([pk0]) + bytes(range(31))
             return pk + struct.pack("<I", 0x662d5a10) + b"\x00" * 64 + bytes([flags]) + name
-        from meshcore_advert import ADV_TYPE_CHAT, ADV_TYPE_REPEATER, ADV_NAME_MASK
+        from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_REPEATER, ADV_NAME_MASK
         self._ingest(MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_ADVERT),
                                     encode_path_len(0), b"",
                                     advert(0xa1, ADV_TYPE_CHAT | ADV_NAME_MASK, b"SimChat")).to_bytes(),

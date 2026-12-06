@@ -33,7 +33,7 @@ jobs:
             PYTHONPATH=be.steeman.meshcore python3 "$t"
           done
 
-      # meshcore.py / meshcore_manager.py / meshcore_boot_service.py import lvgl and mpos, so
+      # meshcore.py / mcbadge_manager.py / mcbadge_boot_service.py import lvgl and mpos, so
       # no test can import them: without this, a syntax error in the UI ships to users.
       - name: App bundle checks
         run: python3 tools/check_app.py be.steeman.meshcore --slug be.steeman.meshcore

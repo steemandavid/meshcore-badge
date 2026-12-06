@@ -14,11 +14,11 @@ ack, which is hashed over that byte, moves with it). Group messages have neither
 field nor an ack, so the timestamp is what varies.
 """
 
-import meshcore_crypto as mc
-import meshcore_dm as dm
-from meshcore_channel import (encode_group_text, decode_group_text, hashtag_secret,
+import mcbadge_crypto as mc
+import mcbadge_dm as dm
+from mcbadge_channel import (encode_group_text, decode_group_text, hashtag_secret,
                               Channel)
-from meshcore_packet import (MeshCorePacket, make_header, encode_path_len,
+from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_GRP_TXT)
 
 
