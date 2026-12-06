@@ -34,7 +34,8 @@ from mcbadge_chat import ChatActivity, ChannelChatActivity, DMChatActivity
 import mcbadge_manager
 import mcbadge_chat
 from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
-from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES
+from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES, ADV_TYPE_REPEATER, ADV_TYPE_ROOM
+import mcbadge_req
 import mcbadge_version
 import mcbadge_presets
 import mcbadge_settings
@@ -293,6 +294,9 @@ class MeshCoreHome(Activity):
         return "  ".join(parts)
 
     def _open_contact(self, pubkey_hex, node_type):
+        if node_type in (ADV_TYPE_REPEATER, ADV_TYPE_ROOM):
+            self.startActivity(Intent(activity_class=ServerActivity, extras={"pubkey": pubkey_hex}))
+            return
         if node_type not in (None, ADV_TYPE_CHAT):
             notice("This is a %s, not a chat node, so it cannot be messaged."
                    % ADV_TYPE_NAMES.get(node_type, "node"))
@@ -360,8 +364,12 @@ class MeshCoreHome(Activity):
 
     def _node_tapped(self, pubkey_hex, node_type):
         m = MeshCoreManager.get_instance()
+        if node_type in (ADV_TYPE_REPEATER, ADV_TYPE_ROOM):
+            # not something to chat with: log in and read its status
+            self.startActivity(Intent(activity_class=ServerActivity, extras={"pubkey": pubkey_hex}))
+            return
         if node_type != ADV_TYPE_CHAT:
-            notice("A %s. Only chat nodes can be messaged from this badge (for now)."
+            notice("A %s. There is nothing this app does with it yet."
                    % ADV_TYPE_NAMES.get(node_type, "node"))
             return
         if not m.is_contact(pubkey_hex):
@@ -1450,6 +1458,148 @@ class ContactActivity(Activity):
     def _ask_remove(self, m, name):
         confirm("Remove contact %s?\n(this also deletes the chat history)" % (name or ""),
                 lambda: (m.remove_contact(self.pubkey), self.finish()), yes="Delete")
+
+
+class ServerActivity(Activity):
+    """A repeater or a room server we are not chatting with but asking things of (F-RP-1..3).
+
+    Intent extras: pubkey. Log in with the server's password; then ask its status and its
+    owner information. This app only reads: it changes nothing on a server, also when the
+    password makes us its administrator. The password is kept sealed on the badge, and used
+    to log in again next time."""
+
+    def __init__(self):
+        super().__init__()
+        self.pubkey = None
+        self.manager = None
+        self.state = None
+        self.result = None
+        self.status_btn = None
+        self.owner_btn = None
+        self.login_btn = None
+        self._busy = False
+        self._sub = None
+        self._auto = False
+
+    def onCreate(self):
+        intent = self.getIntent()
+        self.pubkey = ((intent.extras if intent is not None else {}) or {}).get("pubkey")
+        m = MeshCoreManager.get_instance()
+        node = m.get_node(self.pubkey) or m.get_contact(self.pubkey) or {}
+        e = m.server(self.pubkey) or {}
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        label(col, e.get("name") or node.get("name") or "Server", lv.font_montserrat_16)
+        hint(col, "%s, node %s" % (node.get("type_name") or e.get("type_name") or "server",
+                                   (self.pubkey or "?")[:2]))
+        self.state = label(col, "", lv.font_montserrat_14)
+        bar = hrow(col)
+        self.login_btn = button(bar, "Log in", self._ask_password, grow=1)
+        self.status_btn = button(bar, "Status", lambda: self._ask(mcbadge_req.REQ_GET_STATUS), grow=1)
+        self.owner_btn = button(bar, "Owner", lambda: self._ask(mcbadge_req.REQ_GET_OWNER), grow=1)
+        self.result = label(col, "")
+        hint(col, "This app only reads from a server, also when the password makes it "
+                  "administrator. Requests go over the air: an answer takes some seconds.")
+        self.setContentView(col)
+
+    def onResume(self, screen):
+        super().onResume(screen)
+        self.manager = MeshCoreManager.get_instance()
+        if self.manager.is_service_enabled() and not self.manager.is_running():
+            self.manager.start()
+        self._refresh()
+        self._sub = lambda ev, data: self._on_event(ev, data)
+        self.manager.add_subscriber(self._sub)
+        # log in by itself the first time this screen opens, when a password was kept
+        if not self._auto:
+            self._auto = True
+            e = self.manager.server(self.pubkey)
+            if not e or (e.get("secret") is None and not e.get("await")):
+                pw = self.manager.server_password(self.pubkey)
+                if pw:
+                    self._login(pw, keep=False)
+
+    def onPause(self, screen):
+        super().onPause(screen)
+        if self.manager is not None and self._sub is not None:
+            self.manager.remove_subscriber(self._sub)
+            self._sub = None
+
+    def _refresh(self):
+        m = MeshCoreManager.get_instance()
+        e = m.server(self.pubkey) or {}
+        if e.get("await"):
+            state = "Logging in, waiting for the server..."
+        elif e.get("secret") is None:
+            state = "Not logged in."
+        else:
+            state = "Logged in as %s." % (e.get("role") or "guest")
+            if e.get("role") == "admin":
+                state += " (this app only reads)"
+        lines = []
+        if e.get("last") == "stats" and e.get("stats"):
+            lines = mcbadge_req.format_stats(e["stats"])
+        elif e.get("last") == "owner" and e.get("owner"):
+            o = e["owner"]
+            lines = ["Firmware %s" % o.get("firmware"), "Name %s" % o.get("name"),
+                     "Owner: %s" % (o.get("owner") or "not set")]
+        elif e.get("last") == "raw" and e.get("raw"):
+            lines = ["Answer (%d bytes): %s" % (len(e["raw"]["data"]), e["raw"]["data"].hex()[:48])]
+        for b in (self.status_btn, self.owner_btn):
+            if e.get("secret") is None:
+                b.add_state(lv.STATE.DISABLED)
+            else:
+                b.remove_state(lv.STATE.DISABLED)
+        self.update_ui_threadsafe_if_foreground(
+            lambda: (self.state.set_text(state), self.result.set_text("\n".join(lines))))
+
+    def _on_event(self, event, data):
+        if event == "server" and data and data[0] == self.pubkey:
+            self._refresh()          # _refresh marshals to the UI thread itself
+
+    def _ask_password(self):
+        pw = MeshCoreManager.get_instance().server_password(self.pubkey) or ""
+        setting = {"key": "password", "title": "Password of this server", "ui": "textarea",
+                   "placeholder": "guest, read only or admin password"}
+        self.startActivityForResult(
+            Intent(activity_class=InputActivity, extras={"setting": setting, "value": pw}),
+            self._on_password)
+
+    def _on_password(self, result):
+        if not result or not result.get("result_code"):
+            return
+        pw = (result.get("data", {}).get("value") or "").strip()
+        if pw:
+            lv.async_call(lambda _: self._login(pw), None)
+
+    def _login(self, pw, keep=True):
+        """Off the UI thread: deriving the shared key takes about 0.6 s."""
+        self._busy = True
+        try:
+            import _thread
+            from mpos import TaskManager
+            _thread.stack_size(TaskManager.good_stack_size())
+            _thread.start_new_thread(self._login_thread, (pw, keep))
+        except Exception:
+            self._login_thread(pw, keep)
+
+    def _login_thread(self, pw, keep):
+        m = MeshCoreManager.get_instance()
+        try:
+            ok, err = m.server_login(self.pubkey, pw)
+            if ok and keep:
+                m.remember_server_password(self.pubkey, pw)
+            if not ok:
+                self.update_ui_threadsafe_if_foreground(lambda: notice(err or "Could not log in"))
+        finally:
+            self._busy = False
+
+    def _ask(self, req_type):
+        ok, err = MeshCoreManager.get_instance().server_request(self.pubkey, req_type)
+        if not ok:
+            notice(err or "Could not ask")
 
 
 class PositionActivity(Activity):

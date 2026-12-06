@@ -30,7 +30,7 @@ from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              PAYLOAD_TYPE_ANON_REQ)
 from mcbadge_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
 from mcbadge_advert import (parse_advert, build_advert_appdata, advert_signed_message,
-                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES,
+                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES, ADV_TYPE_ROOM,
                              contact_share_uri, channel_share_uri, parse_channel_uri,
                              normalize_channel_key)
 # Import siblings at module load (while the app dir is on sys.path) and reference them by
@@ -3028,7 +3028,9 @@ class MeshCoreManager:
         e["secret"] = secret
         ts = self._next_ts(e)
         e["await"] = ("login", ts)
-        payload = mcbadge_req.encode_login(secret, pub, other[0], ts, password)
+        # a room server is told to send the messages since our last visit
+        sync = e.get("sync_ts") if e.get("type") == ADV_TYPE_ROOM else None
+        payload = mcbadge_req.encode_login(secret, pub, other[0], ts, password, sync)
         self._send_server_packet(e, PAYLOAD_TYPE_ANON_REQ, payload)
         print("MeshCore: login sent to %s" % (e.get("name") or pubkey_hex[:2]))
         self._notify("server", (pubkey_hex, "login-sent"))
@@ -3143,7 +3145,9 @@ class MeshCoreManager:
             return None
         import binascii
         try:
-            pt = mcbadge_dm.mac_then_decrypt(key, binascii.a2b_base64(blob.encode() if isinstance(blob, str) else blob))
+            data = binascii.a2b_base64(blob.encode() if isinstance(blob, str) else blob)
+            pt = mcbadge_dm.mac_then_decrypt(key, data[:mcbadge_dm.CIPHER_MAC_SIZE],
+                                             data[mcbadge_dm.CIPHER_MAC_SIZE:])
         except Exception:
             return None
         if pt is None:

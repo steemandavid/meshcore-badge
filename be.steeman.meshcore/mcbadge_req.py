@@ -44,13 +44,18 @@ STATS_FIELDS = ("batt_mv", "tx_queue_len", "noise_floor", "last_rssi", "n_recv",
                 "rx_air_time_s", "n_recv_errors")
 
 
-def encode_login(secret, sender_pubkey, dst_hash, timestamp, password):
-    """The payload of an ANON_REQ that logs in with a password."""
+def encode_login(secret, sender_pubkey, dst_hash, timestamp, password, sync_since=None):
+    """The payload of an ANON_REQ that logs in with a password.
+
+    A room server's login carries a second 4-byte field after the timestamp: fetch the
+    messages since then (sync_since; None or 0 for everything)."""
     pw = password.encode("utf-8") if isinstance(password, str) else bytes(password)
     if len(pw) > MAX_PASSWORD_LEN or not pw:
         raise ValueError("a password of 1 to %d bytes" % MAX_PASSWORD_LEN)
-    return bytes([dst_hash & 0xFF]) + bytes(sender_pubkey) + encrypt_then_mac(
-        secret, struct.pack("<I", timestamp & 0xFFFFFFFF) + pw)
+    core = struct.pack("<I", timestamp & 0xFFFFFFFF)
+    if sync_since is not None:
+        core += struct.pack("<I", sync_since & 0xFFFFFFFF)
+    return bytes([dst_hash & 0xFF]) + bytes(sender_pubkey) + encrypt_then_mac(secret, core + pw)
 
 
 def encode_req(secret, sender_pubkey, dst_hash, timestamp, req_type, data=b""):
