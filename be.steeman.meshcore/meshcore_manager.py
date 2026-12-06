@@ -268,6 +268,7 @@ class MeshCoreManager:
         self._spi_glitches = 0                   # failed status reads that were not a wedge
         self._rf_switch_fixes = 0                # times the antenna switch was found off RX
         self._silent_tx = 0                      # transmits refused because the chip was silent
+        self._rx_timeouts = 0                    # RX timeout flags found latched, and cleared
         self._dirty_channels = set()              # channel names with unsaved history
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
@@ -494,6 +495,7 @@ class MeshCoreManager:
             "spi_glitches": self._spi_glitches,
             "rf_switch_fixes": self._rf_switch_fixes,
             "silent_tx": self._silent_tx,
+            "rx_timeouts": self._rx_timeouts,
             "nodes": len(self._nodes),
             "contacts": len(self._contacts),
         }
@@ -1445,6 +1447,19 @@ class MeshCoreManager:
             self._last_status_byte = st          # stash for the UI diagnostics (no SPI there)
             # chip mode = status bits [6:4]; 0x50 = RX (healthy).
             if (st & 0x70) == 0x50:
+                # In receive, but is it still able to hear? Seen on a badge: status RX for 21
+                # minutes, not one packet, with the chip's RX timeout flag (0x0020) left set.
+                # DIO1 only carries RX_DONE, so the poller never looked, and nothing ever
+                # cleared the flag or started receiving again. A restart cleared it.
+                try:
+                    irq = self._radio.getIrqStatus()
+                except Exception:
+                    irq = 0
+                if irq & 0x0020:
+                    self._rx_timeouts += 1
+                    print("MeshCoreManager: RX timeout flag was left set; listening again")
+                    self._radio.clearIrqStatus()
+                    self._radio.startReceive()
                 if self._rx_bad:
                     print("MeshCoreManager: RX recovered")
                 self._rx_bad = 0

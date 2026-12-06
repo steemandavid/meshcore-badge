@@ -372,6 +372,53 @@ def test_queued_packet_waits_before_it_goes_out():
     print("queued packet waits: ok")
 
 
+def test_latched_rx_timeout_flag_starts_listening_again():
+    """Seen on badge #1: status RX for 21 minutes and not one packet received, with the chip's
+    RX timeout flag (0x0020) left set. DIO1 only carries RX_DONE, so the poller never looked.
+    The watchdog now does, and starts receiving again."""
+    class Radio:
+        def __init__(self, irq):
+            self.irq_status = irq
+            self.rearmed = 0
+
+        def getStatus(self):
+            return 0x52
+
+        def getIrqStatus(self):
+            return self.irq_status
+
+        def clearIrqStatus(self):
+            self.irq_status = 0
+
+        def startReceive(self):
+            self.rearmed += 1
+
+        def clearDio1Action(self):
+            pass
+
+    was = mm.simulation_mode
+    mm.simulation_mode = False
+    try:
+        m = _fresh()
+        m._radio_ready = True
+        r = Radio(0x0020)
+        m._radio = r
+        m._rx_watchdog()
+        _assert(r.rearmed == 1 and m._rx_timeouts == 1 and m._reinit_count == 0)
+        m._last_rx_check_ms = 0
+        m._rx_watchdog()                        # nothing left to do now
+        _assert(r.rearmed == 1 and m._rx_timeouts == 1)
+        r = Radio(0x0080)                       # a packet is being received right now: hands off
+        m._radio = r
+        m._last_rx_check_ms = 0
+        m._rx_watchdog()
+        _assert(r.rearmed == 0 and m._rx_timeouts == 1)
+        _assert(m.radio_status()["rx_timeouts"] == 1)
+    finally:
+        mm.simulation_mode = was
+    print("latched RX timeout flag: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
