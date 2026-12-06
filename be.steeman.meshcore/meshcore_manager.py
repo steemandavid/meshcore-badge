@@ -1386,17 +1386,19 @@ class MeshCoreManager:
         try:
             st = self._radio.getStatus()
             if st == 0x00:
-                # The chip did not answer. One failed read can be the LCD's traffic on the SPI
-                # bus the radio shares: ask twice more before believing it is wedged, because
-                # believing it means a CH32 reset and a second or two of deafness.
-                time.sleep_ms(30)
-                st = self._radio.getStatus()
-                if st == 0x00:
-                    time.sleep_ms(150)
+                # The chip did not answer. That is not always a wedged radio: the SX1262 shares
+                # its SPI bus with the LCD, and a read during the LCD's traffic returns zeros.
+                # Measured on a badge, three reads 180 ms apart were still all 0x00 right before
+                # a reset that may not have been needed. So keep asking for about 1.5 s; believing
+                # it means a CH32 reset and a second or two of deafness.
+                for _ in range(14):
+                    time.sleep_ms(100)
                     st = self._radio.getStatus()
+                    if st != 0x00:
+                        break
                 if st != 0x00:
                     self._spi_glitches += 1
-                    print("MeshCoreManager: SPI glitch (status 0x00 twice, then 0x%02x)" % st)
+                    print("MeshCoreManager: SPI silent, then 0x%02x again (no reset needed)" % st)
             self._last_status_byte = st          # stash for the UI diagnostics (no SPI there)
             # chip mode = status bits [6:4]; 0x50 = RX (healthy).
             if (st & 0x70) == 0x50:

@@ -271,9 +271,14 @@ def test_watchdog_confirms_a_silent_chip_before_resetting():
         _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 3)
         m = _fresh()
         m._radio_ready = True
-        m._radio = FakeRadio([0x00, 0x00, 0x00])  # silent three times: wedged, reset
+        m._radio = FakeRadio([0x00] * 15)          # silent for the whole 1.5 s: wedged, reset
         m._rx_watchdog()
         _assert(m._reinit_count == 1 and m._spi_glitches == 0)
+        m = _fresh()
+        m._radio_ready = True
+        m._radio = FakeRadio([0x00] * 9 + [0x50])   # silent for about a second, then fine
+        m._rx_watchdog()
+        _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 10)
         m = _fresh()
         m._radio_ready = True
         m._radio = FakeRadio([0x30, 0x30, 0x30, 0x30, 0x30, 0x30])   # standby: re-arm twice
