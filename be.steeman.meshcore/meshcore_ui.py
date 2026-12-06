@@ -234,12 +234,33 @@ def dialog(text, actions, title=None):
         refocus(prev)
 
     mbox = lv.msgbox()
-    mbox.set_width(DisplayMetrics.pct_of_width(85))
+    mbox.set_width(DisplayMetrics.pct_of_width(90))
     if title:
         mbox.add_title(title)
     mbox.add_text(text)
+    # Three buttons fit side by side on 320 px; more go in rows of three of their own, above
+    # the message box's own footer.
+    bottom = list(actions)
+    if len(actions) > 3:
+        holder = None
+        try:
+            holder = mbox.get_content()
+        except Exception as e:
+            print("MeshCore: dialog row skipped:", repr(e))
+        if holder is not None:
+            first = None
+            for i in range(0, len(actions), 3):
+                row = hrow(holder)
+                row.set_width(lv.pct(100))
+                for text_, cb, color in actions[i:i + 3]:
+                    b = button(row, text_, lambda f=cb: (_close(mbox), f() if f else None),
+                               grow=1, color=color)
+                    if first is None:
+                        first = b
+            refocus(first)
+            return mbox
     first = None
-    for text_, cb, color in actions:
+    for text_, cb, color in bottom:
         b = mbox.add_footer_button(text_)
         if color is not None:
             b.set_style_bg_color(lv.color_hex(color), 0)

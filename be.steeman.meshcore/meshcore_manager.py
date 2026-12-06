@@ -252,6 +252,7 @@ class MeshCoreManager:
         self._ch32_reset_count = 0                # CH32 expander LoRa resets attempted
         self._ch32_reset_fail_count = 0           # ... of which the readback did not confirm
         self._compat_autodisabled = False         # service was force-disabled this boot
+        self._spi_glitches = 0                   # failed status reads that were not a wedge
         self._dirty_channels = set()              # channel names with unsaved history
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
@@ -475,6 +476,7 @@ class MeshCoreManager:
             "reinits": self._reinit_count,
             "ch32_resets": self._ch32_reset_count,
             "ch32_reset_fails": self._ch32_reset_fail_count,
+            "spi_glitches": self._spi_glitches,
             "nodes": len(self._nodes),
             "contacts": len(self._contacts),
         }
@@ -731,7 +733,7 @@ class MeshCoreManager:
             print("MeshCore: contact_uri error:", repr(e))
             return None
 
-    def backup_identity_to_sd(self, path="/sdcard/meshcore_identity.json"):
+    def backup_identity_to_sd(self, name="meshcore_identity.json"):
         """Write the identity (name + keys, hex) to the SD card. Returns (ok, info)."""
         pub, prv = self.get_identity()
         if pub is None:
@@ -739,16 +741,14 @@ class MeshCoreManager:
         try:
             import binascii
             import ujson
-            from mpos import sdcard
-            sdcard.mount_with_optional_format("/sdcard")
+            path = "%s/%s" % (self._mount_sd(), name)
             data = {
                 "name": self.nickname(),
                 "node_id": "%02x" % pub[0],
                 "public_key": binascii.hexlify(pub).decode(),
                 "private_key": binascii.hexlify(prv).decode(),
             }
-            with open(path, "w") as f:
-                ujson.dump(data, f)
+            meshcore_store.atomic_write(path, ujson.dumps(data))
             print("MeshCore: identity backed up to", path)
             return (True, path)
         except Exception as e:
@@ -1371,6 +1371,18 @@ class MeshCoreManager:
             return  # bus busy (mid RX/TX) -> check again next tick
         try:
             st = self._radio.getStatus()
+            if st == 0x00:
+                # The chip did not answer. One failed read can be the LCD's traffic on the SPI
+                # bus the radio shares: ask twice more before believing it is wedged, because
+                # believing it means a CH32 reset and a second or two of deafness.
+                time.sleep_ms(30)
+                st = self._radio.getStatus()
+                if st == 0x00:
+                    time.sleep_ms(150)
+                    st = self._radio.getStatus()
+                if st != 0x00:
+                    self._spi_glitches += 1
+                    print("MeshCoreManager: SPI glitch (status 0x00 twice, then 0x%02x)" % st)
             self._last_status_byte = st          # stash for the UI diagnostics (no SPI there)
             # chip mode = status bits [6:4]; 0x50 = RX (healthy).
             if (st & 0x70) == 0x50:
@@ -2722,13 +2734,35 @@ class MeshCoreManager:
             print("MeshCore: import error:", repr(e))
             return (False, str(e))
 
-    def import_identity_from_sd(self, path="/sdcard/meshcore_identity.json"):
+    def _mount_sd(self):
+        """Mount the SD card if it is not mounted; returns the folder it is mounted on."""
+        from mpos import SDCardManager
+        if not SDCardManager.is_mounted():
+            SDCardManager.mount()
+        return SDCardManager.get_mount_point() or "/sdcard"
+
+    def export_config_to_sd(self, name="meshcore_config.json"):
+        try:
+            path = "%s/%s" % (self._mount_sd(), name)
+        except Exception as e:
+            return (False, "no SD card (%s)" % e)
+        return self.export_config(path)
+
+    def import_config_from_sd(self, name="meshcore_config.json"):
+        try:
+            path = "%s/%s" % (self._mount_sd(), name)
+        except Exception as e:
+            return (False, "no SD card (%s)" % e)
+        return self.import_config(path)
+
+    def import_identity_from_sd(self, name="meshcore_identity.json"):
         """Take the identity (name + keypair) from a backup file. Everything that knows this
         badge by its key will see a different node afterwards. Returns (ok, info)."""
         try:
             import binascii
             import json
             from mpos import SharedPreferences
+            path = "%s/%s" % (self._mount_sd(), name)
             with open(path, "r") as f:
                 data = json.load(f)
             pub = binascii.unhexlify(data["public_key"].encode())

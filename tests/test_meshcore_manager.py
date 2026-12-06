@@ -233,6 +233,57 @@ def test_discovered_keeps_every_node_type():
     print("discovered: ok")
 
 
+def test_watchdog_confirms_a_silent_chip_before_resetting():
+    """A single status read of 0x00 is not a wedged radio: on the badges it happened about
+    every 20 minutes and each one cost a CH32 reset, until the watchdog learned to ask again."""
+    if not hasattr(time, "sleep_ms"):
+        time.sleep_ms = lambda ms: None
+
+    class FakeRadio:
+        def __init__(self, answers):
+            self.answers = list(answers)
+            self.reads = 0
+
+        def getStatus(self):
+            self.reads += 1
+            return self.answers.pop(0) if self.answers else 0x50
+
+        def clearIrqStatus(self):
+            pass
+
+        def startReceive(self):
+            pass
+
+    was = mm.simulation_mode
+    mm.simulation_mode = False
+    try:
+        m = _fresh()
+        m._radio_ready = True
+        m._radio = FakeRadio([0x00, 0x50])        # one failed read, then a healthy chip
+        m._rx_watchdog()
+        _assert(m._reinit_count == 0 and m._spi_glitches == 1)
+        _assert(m._last_status_byte == 0x50 and m._radio.reads == 2)
+        _assert(m.radio_status()["spi_glitches"] == 1)
+        m = _fresh()
+        m._radio_ready = True
+        m._radio = FakeRadio([0x00, 0x00, 0x50])  # two failed reads: still not believed
+        m._rx_watchdog()
+        _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 3)
+        m = _fresh()
+        m._radio_ready = True
+        m._radio = FakeRadio([0x00, 0x00, 0x00])  # silent three times: wedged, reset
+        m._rx_watchdog()
+        _assert(m._reinit_count == 1 and m._spi_glitches == 0)
+        m = _fresh()
+        m._radio_ready = True
+        m._radio = FakeRadio([0x30, 0x30, 0x30, 0x30, 0x30, 0x30])   # standby: re-arm twice
+        m._rx_watchdog()
+        _assert(m._reinit_count == 0 and m._rx_bad == 1 and m._radio.reads == 1)
+    finally:
+        mm.simulation_mode = was
+    print("watchdog confirms a silent chip: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

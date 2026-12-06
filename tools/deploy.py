@@ -30,6 +30,22 @@ MARK = "MESHDEPLOY"
 LINE = re.compile(r"^%s ([0-9a-f]{64}) (\S.*)$" % MARK)
 TIMEOUT = 90
 
+# Runs on the badge before anything is copied. The app's radio worker prints a line for every
+# advert and packet it hears, on the same REPL output that mpremote's own data travels over: a
+# print in the middle of a copy garbles the stream (seen as "SyntaxError", "could not enter raw
+# repl", or a copy that never finishes). Stopping the worker makes the badge quiet; a reboot or
+# a restart of the app starts it again.
+QUIET_SCRIPT = """
+try:
+    import meshcore_manager, time
+    m = meshcore_manager.MeshCoreManager.get_instance()
+    m._running = False
+    time.sleep(0.4)          # let the worker leave its loop before the first copy
+    print('radio worker stopped for the deploy')
+except Exception as e:
+    print('nothing to quiet:', e)
+"""
+
 # Runs on the badge. __pycache__ is skipped: the badge writes it itself. remote_app is passed
 # in as a plain path without the ":" that mpremote uses to mark a remote path.
 HASH_SCRIPT = """
@@ -173,6 +189,9 @@ def main():
         print("checking %s on the badge as %s" % (app, remote_app))
     else:
         print("deploying %s (%d files) to %s" % (app, len(files), port))
+        rc, out = mpremote(port, "exec", QUIET_SCRIPT)
+        if rc != 0:
+            sys.exit("the badge did not answer the quiet-down step:\n" + out.strip()[-400:])
         # Every directory first (the app folder itself included), so a file copy never lands in
         # a folder that does not exist yet. mkdir fails when it already exists: fine.
         dirs = sorted({os.path.dirname(rel) for rel, _ in files})
@@ -194,6 +213,11 @@ def main():
         if reboot_and_wait(port):
             print("verifying again after the reboot")
             problems = verify(port, appdir, files)
+    elif not problems:
+        # No reboot: the old code keeps running, so give it its worker back if the service is on.
+        mpremote(port, "exec", "import meshcore_manager as mm\n"
+                  "m = mm.MeshCoreManager.get_instance()\n"
+                  "if m.is_service_enabled():\n    m.start()")
     if problems:
         sys.exit(1)
 
