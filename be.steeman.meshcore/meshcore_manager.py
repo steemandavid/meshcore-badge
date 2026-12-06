@@ -2585,6 +2585,10 @@ class MeshCoreManager:
             _, result = self._radio.send(raw)   # non-blocking: returns immediately
             print("MeshCoreManager: TX result %s"
                   % meshcore_radio.status_name(self._radio, result))
+            # The chip is on its own now: no SPI until the airtime is over, so the screen may
+            # refresh again during the wait (almost a second per packet).
+            self._unquiet_display(paused)
+            paused = False
             # Wait out the airtime with NO SPI whatsoever. send() is non-blocking, so we must
             # wait before re-arming RX -- but polling getIrqStatus() during TX collides with
             # the LCD's DMA on the shared SPI bus 2 and WEDGES the radio (GetStatus -> 0x00).
@@ -2599,6 +2603,8 @@ class MeshCoreManager:
             print("MeshCoreManager: TX exception:", repr(e))
         finally:
             # Antenna back to the RX path, clear any latched IRQ, then re-arm receive.
+            if not paused:
+                paused = self._quiet_display()
             if self._rf_sw is not None:
                 self._rf_sw.value(1)
             try:
