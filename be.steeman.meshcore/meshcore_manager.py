@@ -125,6 +125,14 @@ HIST_FLUSH_MS = 5000    # channel histories are written at most this often (flas
 # an answer sent at once was on the air before the other side listened again. Measured between
 # two badges: two of three DM acknowledgements in a row were sent like that, and missed. It
 # also keeps two nodes that answer the same packet from answering in the same instant.
+# The display and the LoRa chip share one SPI bus on the Fri3d 2026 badge, and the LoRa driver
+# sends its bytes one SPI call at a time with the chip selected in between. MicroPythonOS starts
+# a screen refresh whenever the VM checks for pending events, so one can start in the middle of
+# such a transaction, on this very thread: the display's bytes then arrive at the LoRa chip as
+# command or data bytes. That is what silences the chip (status 0x00) and leaves its RX timeout
+# flag set; on a badge it happened every few minutes. So screen refreshes are stopped around
+# every radio transaction, and a refresh that was already queued is given time to finish first.
+DISPLAY_SETTLE_MS = 12
 TX_DELAY_MIN_MS = 250
 TX_DELAY_MAX_MS = 500
 LED_MS = 3000           # how long a message lights the LEDs
@@ -269,6 +277,7 @@ class MeshCoreManager:
         self._rf_switch_fixes = 0                # times the antenna switch was found off RX
         self._silent_tx = 0                      # transmits refused because the chip was silent
         self._rx_timeouts = 0                    # RX timeout flags found latched, and cleared
+        self._display_paused = False             # screen refreshes are stopped by us right now
         self._dirty_channels = set()              # channel names with unsaved history
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
@@ -1169,6 +1178,7 @@ class MeshCoreManager:
         # it (see _reset_lora_via_ch32) -- so a failed begin() gets a second begin(), not a
         # second reset. Only a bring-up that still fails after that resets again, and
         # _attempt_reinit's backoff keeps those far apart.
+        paused = self._quiet_display()
         self._reset_lora_via_ch32()
         for attempt in (1, 2):
             if fri3d:
@@ -1200,6 +1210,8 @@ class MeshCoreManager:
         except Exception as e:
             print("MeshCoreManager: RX setup failed:", repr(e))
             return False
+        finally:
+            self._unquiet_display(paused)
 
     def _radio_init_thread(self):
         import time
@@ -1318,6 +1330,7 @@ class MeshCoreManager:
             pass  # pin read unavailable -> fall through to the SPI status check
         rc = meshcore_radio.consts(self._radio)
         got = False
+        paused = self._quiet_display()
         self._radio_lock.acquire()
         try:
             events = self._radio.getIrqStatus()
@@ -1345,6 +1358,7 @@ class MeshCoreManager:
                 print("MeshCoreManager: re-arm failed:", repr(e2))
         finally:
             self._radio_lock.release()
+            self._unquiet_display(paused)
         return got
 
     def _rx_pending(self):
@@ -1365,6 +1379,45 @@ class MeshCoreManager:
         span = TX_DELAY_MAX_MS - TX_DELAY_MIN_MS
         delay = TX_DELAY_MIN_MS + (self._rand_byte() * span) // 255
         self._tx_queue.append((bytes(raw), self._now_ms() + delay))
+
+    def _quiet_display(self):
+        """Stop screen refreshes from starting (see DISPLAY_SETTLE_MS). Returns True when the
+        caller has to end that with _unquiet_display(). Calls may nest: only the outermost one
+        counts."""
+        if self._display_paused:
+            return False
+        th = None
+        try:
+            import mpos
+            import time
+            th = getattr(getattr(mpos, "ui", None), "task_handler", None)
+            if th is None:
+                return False
+            th.disable()
+            self._display_paused = True
+            time.sleep_ms(DISPLAY_SETTLE_MS)   # let a refresh that was already queued finish
+            return True
+        except Exception as e:
+            print("MeshCoreManager: could not pause the display:", repr(e))
+            self._display_paused = False
+            if th is not None:
+                try:
+                    th.enable()
+                except Exception:
+                    pass
+            return False
+
+    def _unquiet_display(self, paused):
+        if not paused:
+            return
+        self._display_paused = False
+        try:
+            import mpos
+            th = getattr(getattr(mpos, "ui", None), "task_handler", None)
+            if th is not None:
+                th.enable()
+        except Exception as e:
+            print("MeshCoreManager: could not resume the display:", repr(e))
 
     def _check_rf_switch(self):
         """The antenna switch (GPIO 46) must sit on the receive path except during a transmit,
@@ -1417,6 +1470,7 @@ class MeshCoreManager:
         if not self._radio_lock.acquire(0):
             return  # bus busy (mid RX/TX) -> check again next tick
         try:
+            paused = self._quiet_display()
             st = self._radio.getStatus()
             if st == 0x00:
                 # The chip did not answer. That is not always a wedged radio: the SX1262 shares
@@ -1479,6 +1533,7 @@ class MeshCoreManager:
             reinit = True
         finally:
             self._radio_lock.release()
+            self._unquiet_display(paused)
         if reinit:
             self._attempt_reinit(now)
 
@@ -2501,6 +2556,7 @@ class MeshCoreManager:
         # in its SPI command timeout, minutes long, with this thread (and so the watchdog, which
         # lives here) stuck inside. Measured on a badge: two packets queued, the radio deaf for
         # minutes, then ERR_SPI_CMD_TIMEOUT. So ask first, and leave the packet queued.
+        paused = self._quiet_display()
         self._radio_lock.acquire()
         silent = True
         try:
@@ -2509,6 +2565,8 @@ class MeshCoreManager:
             silent = True                  # no answer at all
         finally:
             self._radio_lock.release()
+            if silent:
+                self._unquiet_display(paused)
         if silent:
             self._silent_tx += 1
             print("MeshCoreManager: chip silent, packet left queued (%d)" % len(self._tx_queue))
@@ -2552,6 +2610,7 @@ class MeshCoreManager:
             except Exception:
                 pass
             self._radio_lock.release()
+            self._unquiet_display(paused)
         return ok
 
     # --- time, when the badge has no clock of its own ----------------------- #

@@ -22,6 +22,14 @@ the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://ba
 - **Encrypted direct messages** — 1:1 messages (X25519 + AES-128 + HMAC) with delivery acks. The
   first one is flooded; once the contact returns the route, the next ones take it, and only when
   the last attempt on that route fails does it go back to flooding.
+- **Message details** — A or a tap on a message: time, signal, hops, and for one of your own DMs
+  "Send again" or "Stop waiting". A line per day, and between read and unread messages.
+- **Channels your way** — rename a private channel, mute it, keep its messages for N days, sort
+  by name; block a sender.
+- **Quiet hours** — no buzzer between two hours of the day.
+- **Automatic contacts** — a chat node heard within N hops becomes a contact by itself.
+- **Position, backup** — a position in your advert; settings (never your keys) to and from the
+  SD card.
 - **Radio presets** — the presets published by the MeshCore project (EU/UK (Narrow) by default),
   or your own frequency, bandwidth, spreading factor, coding rate and power. Changed live.
 - **Identity** — Ed25519 keypair (pure-Python, on-device), signed adverts (manual, or automatic
@@ -32,6 +40,10 @@ the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://ba
   LEDs in a colour per message kind (green DM, blue channel).
 
 Wire-compatible with real MeshCore nodes. Protocol logic is pure-Python and unit-tested off-badge.
+
+**On the clock:** a badge without WiFi does not know the time. The app derives it from adverts of
+nodes that do (two that have to agree); until then the chat shows no times and retention does
+not count.
 
 ## Controls
 
