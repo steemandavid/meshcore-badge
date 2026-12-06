@@ -768,6 +768,9 @@ class MeshCoreManager:
 
     def backup_identity_to_sd(self, name="meshcore_identity.json"):
         """Write the identity (name + keys, hex) to the SD card. Returns (ok, info)."""
+        return self._sd_operation(lambda: self._write_identity_to_sd(name))
+
+    def _write_identity_to_sd(self, name):
         pub, prv = self.get_identity()
         if pub is None:
             return (False, "no identity to back up")
@@ -2913,23 +2916,44 @@ class MeshCoreManager:
             SDCardManager.mount()
         return SDCardManager.get_mount_point() or "/sdcard"
 
-    def export_config_to_sd(self, name="meshcore_config.json"):
+    def _sd_operation(self, fn):
+        """Run fn() with the radio stopped, and start the radio again afterwards. The SD card
+        sits on the radio's SPI bus: a card transaction in the middle of one of the radio's
+        (byte-at-a-time) transactions is how the chip gets wedged, and the other way round a
+        block of the card is written with the wrong bytes."""
+        was = self._running and not simulation_mode
+        if was:
+            self.stop()
         try:
-            path = "%s/%s" % (self._mount_sd(), name)
-        except Exception as e:
-            return (False, "no SD card (%s)" % e)
-        return self.export_config(path)
+            return fn()
+        finally:
+            if was:
+                self.start()
+
+    def export_config_to_sd(self, name="meshcore_config.json"):
+        def _do():
+            try:
+                path = "%s/%s" % (self._mount_sd(), name)
+            except Exception as e:
+                return (False, "no SD card (%s)" % e)
+            return self.export_config(path)
+        return self._sd_operation(_do)
 
     def import_config_from_sd(self, name="meshcore_config.json"):
-        try:
-            path = "%s/%s" % (self._mount_sd(), name)
-        except Exception as e:
-            return (False, "no SD card (%s)" % e)
-        return self.import_config(path)
+        def _do():
+            try:
+                path = "%s/%s" % (self._mount_sd(), name)
+            except Exception as e:
+                return (False, "no SD card (%s)" % e)
+            return self.import_config(path)
+        return self._sd_operation(_do)
 
     def import_identity_from_sd(self, name="meshcore_identity.json"):
         """Take the identity (name + keypair) from a backup file. Everything that knows this
         badge by its key will see a different node afterwards. Returns (ok, info)."""
+        return self._sd_operation(lambda: self._read_identity_from_sd(name))
+
+    def _read_identity_from_sd(self, name):
         try:
             import binascii
             import json
