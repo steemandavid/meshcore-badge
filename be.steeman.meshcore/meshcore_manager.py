@@ -260,6 +260,7 @@ class MeshCoreManager:
         self._compat_autodisabled = False         # service was force-disabled this boot
         self._spi_glitches = 0                   # failed status reads that were not a wedge
         self._rf_switch_fixes = 0                # times the antenna switch was found off RX
+        self._silent_tx = 0                      # transmits refused because the chip was silent
         self._dirty_channels = set()              # channel names with unsaved history
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
@@ -485,6 +486,7 @@ class MeshCoreManager:
             "ch32_reset_fails": self._ch32_reset_fail_count,
             "spi_glitches": self._spi_glitches,
             "rf_switch_fixes": self._rf_switch_fixes,
+            "silent_tx": self._silent_tx,
             "nodes": len(self._nodes),
             "contacts": len(self._contacts),
         }
@@ -1405,10 +1407,10 @@ class MeshCoreManager:
             if st == 0x00:
                 # The chip did not answer. That is not always a wedged radio: the SX1262 shares
                 # its SPI bus with the LCD, and a read during the LCD's traffic returns zeros.
-                # Measured on a badge, three reads 180 ms apart were still all 0x00 right before
-                # a reset that may not have been needed. So keep asking for about 1.5 s; believing
-                # it means a CH32 reset and a second or two of deafness.
-                for _ in range(14):
+                # Measured on badges: no silence ever cleared by itself, not in 180 ms and not in
+                # 1.5 s (0 glitches out of every silence seen). So ask for half a second only: a
+                # longer wait just keeps the radio deaf longer before the reset that is needed.
+                for _ in range(5):
                     time.sleep_ms(100)
                     st = self._radio.getStatus()
                     if st != 0x00:
@@ -1537,10 +1539,12 @@ class MeshCoreManager:
                 except Exception as e:
                     print("MeshCoreManager: tx drain error:", repr(e))
                 did_tx = True
-            # 4) Idle: run the RX watchdog (re-arm/re-init if the chip fell out of RX), flush
-            #    any coalesced DM-history writes, then sleep briefly. No auto-advert.
+            # 4) The RX watchdog, every iteration (it limits itself to once per 2 s). It used
+            # to run only when there was nothing to do, so a queue that kept the loop busy kept
+            # a wedged radio wedged.
+            self._rx_watchdog()
+            # 5) Idle: retries, flushing the histories, adverts, retention.
             if not did_rx and not did_proc and not did_tx:
-                self._rx_watchdog()
                 if self._retries:
                     try:
                         self._retry_tick()
@@ -1552,6 +1556,8 @@ class MeshCoreManager:
                 self._maybe_auto_advert()
                 self._maybe_apply_retention()
                 time.sleep(0.02)   # portable (MicroPython + CPython)
+            else:
+                time.sleep_ms(2)   # never spin: the badge has other threads to run
         self._worker_running = False
         self._flush_dirty_history()   # persist anything pending as the worker exits
         self._flush_channels()
@@ -2463,8 +2469,18 @@ class MeshCoreManager:
             return False
         import time
         ok = False
+        silent = False
         self._radio_lock.acquire()
         try:
+            # Is the chip there? A transmit to a silent chip does not fail fast: the driver
+            # waits for its SPI command timeout, minutes long, with this thread (and so the
+            # watchdog, which lives here) stuck inside. Measured on a badge: ERR_SPI_CMD_TIMEOUT
+            # after minutes, with two packets queued and the radio deaf all the time.
+            if self._radio.getStatus() == 0x00:
+                silent = True
+                self._silent_tx += 1
+                print("MeshCoreManager: chip silent, packet left queued (%d)" % len(self._tx_queue))
+                return False
             # RF switch: GPIO46 HIGH = RX path, LOW = TX path. Route the antenna to the
             # PA for the duration of the transmit, or nothing radiates.
             if self._rf_sw is not None:
@@ -2497,6 +2513,11 @@ class MeshCoreManager:
             except Exception:
                 pass
             self._radio_lock.release()
+        if silent:
+            # Let the watchdog know now rather than on its next round, and do not wait out a
+            # back-off grown by earlier failures: a queued packet is waiting for this radio.
+            self._rx_bad = max(self._rx_bad, 1)
+            self._last_reinit_ms = 0
         return ok
 
     # --- time, when the badge has no clock of its own ----------------------- #

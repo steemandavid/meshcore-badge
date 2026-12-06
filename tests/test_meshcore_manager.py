@@ -12,6 +12,8 @@ import time
 if not hasattr(time, "ticks_ms"):          # MicroPython API, absent on desktop CPython
     time.ticks_ms = lambda: int(time.time() * 1000)
     time.ticks_diff = lambda a, b: a - b
+if not hasattr(time, "sleep_ms"):
+    time.sleep_ms = lambda ms: None
 
 import meshcore_manager as mm
 from meshcore_manager import MeshCoreManager, plan_retry
@@ -236,9 +238,6 @@ def test_discovered_keeps_every_node_type():
 def test_watchdog_confirms_a_silent_chip_before_resetting():
     """A single status read of 0x00 is not a wedged radio: on the badges it happened about
     every 20 minutes and each one cost a CH32 reset, until the watchdog learned to ask again."""
-    if not hasattr(time, "sleep_ms"):
-        time.sleep_ms = lambda ms: None
-
     class FakeRadio:
         def __init__(self, answers):
             self.answers = list(answers)
@@ -271,14 +270,14 @@ def test_watchdog_confirms_a_silent_chip_before_resetting():
         _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 3)
         m = _fresh()
         m._radio_ready = True
-        m._radio = FakeRadio([0x00] * 15)          # silent for the whole 1.5 s: wedged, reset
+        m._radio = FakeRadio([0x00] * 6)           # silent for the whole half second: wedged
         m._rx_watchdog()
         _assert(m._reinit_count == 1 and m._spi_glitches == 0)
         m = _fresh()
         m._radio_ready = True
-        m._radio = FakeRadio([0x00] * 9 + [0x50])   # silent for about a second, then fine
+        m._radio = FakeRadio([0x00] * 3 + [0x50])  # silent briefly, then fine again
         m._rx_watchdog()
-        _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 10)
+        _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 4)
         m = _fresh()
         m._radio_ready = True
         m._radio = FakeRadio([0x30, 0x30, 0x30, 0x30, 0x30, 0x30])   # standby: re-arm twice
@@ -311,6 +310,48 @@ def test_radio_that_never_brought_up_is_retried():
     finally:
         mm.simulation_mode = was
     print("radio without bring-up is retried: ok")
+
+
+def test_no_transmit_to_a_silent_chip():
+    """A transmit to a silent chip blocks the worker in the driver for minutes (its SPI command
+    timeout), and the watchdog lives in that same thread. So the chip is asked first."""
+    class SilentRadio:
+        def __init__(self, status):
+            self.status = status
+            self.sent = []
+
+        def getStatus(self):
+            return self.status
+
+        def send(self, raw):
+            self.sent.append(raw)
+            return (len(raw), 0)
+
+        def clearIrqStatus(self):
+            pass
+
+        def startReceive(self):
+            pass
+
+    was = mm.simulation_mode
+    mm.simulation_mode = False
+    try:
+        m = _fresh()
+        m._radio_ready = True
+        r = SilentRadio(0x00)
+        m._radio = r
+        _assert(m._enqueue_tx(b"\x15\x00abc") is None)
+        _assert(m._transmit(b"\x15\x00abc") is False)
+        _assert(r.sent == [], "a packet was handed to a chip that does not answer")
+        _assert(m.radio_status()["silent_tx"] == 1)
+        _assert(m._last_reinit_ms == 0, "the watchdog should not wait out its back-off now")
+        r2 = SilentRadio(0x52)
+        m._radio = r2
+        m._rf_sw = None
+        _assert(m._transmit(b"\x15\x00abc") is True and len(r2.sent) == 1)
+    finally:
+        mm.simulation_mode = was
+    print("no transmit to a silent chip: ok")
 
 
 if __name__ == "__main__":
