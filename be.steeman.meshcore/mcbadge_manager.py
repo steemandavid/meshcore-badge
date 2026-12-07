@@ -45,6 +45,7 @@ import mcbadge_settings  # noqa: F401
 import mcbadge_presets   # noqa: F401
 import mcbadge_store     # noqa: F401
 import mcbadge_clock
+import mcbadge_scope
 import mcbadge_req      # noqa: F401
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
@@ -1386,7 +1387,20 @@ class MeshCoreManager:
         at once: the node it answers is still coming back from its own transmit."""
         span = TX_DELAY_MAX_MS - TX_DELAY_MIN_MS
         delay = TX_DELAY_MIN_MS + (self._rand_byte() * span) // 255
-        self._tx_queue.append((bytes(raw), self._now_ms() + delay))
+        raw = mcbadge_scope.scope_raw(bytes(raw), self._scope_key())
+        self._tx_queue.append((raw, self._now_ms() + delay))
+
+    def _scope_key(self):
+        """The transport key of the flood_scope setting, or None (unscoped). Cached per name."""
+        name = self.get_setting("flood_scope") or ""
+        cached = getattr(self, "_scope_cache", None)
+        if cached is None or cached[0] != name:
+            try:
+                cached = (name, mcbadge_scope.region_key(name))
+            except ValueError:
+                cached = (name, None)
+            self._scope_cache = cached
+        return cached[1]
 
     def _quiet_display(self):
         """Stop screen refreshes from starting (see DISPLAY_SETTLE_MS). Returns True when the

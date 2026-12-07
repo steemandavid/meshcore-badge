@@ -9,6 +9,7 @@ never leave the app with, say, zero send attempts or an advert every minute.
 """
 
 import mcbadge_presets
+import mcbadge_scope
 
 DEFAULT_QUICK_MESSAGES = ["OK", "Yes", "No", "On my way", "Where are you?", "Come to the bar"]
 MIN_AUTO_ADVERT_H = 3          # NF-6: never flood an advert more often than this
@@ -45,6 +46,9 @@ DEFAULTS = {
     # {"freq": MHz, "sf": n, "bw": kHz, "cr": n, "power": dBm}; only valid when preset is None
     "custom_radio": (dict, None),
     "tx_power": (int, 22),
+    # Region floods are scoped to (transport codes), without '#'; "" = unscoped. Repeaters
+    # that deny unscoped floods only pass on scoped ones (see mcbadge_scope).
+    "flood_scope": (str, ""),
 }
 
 MAX_QUICK_MESSAGES = 12
@@ -180,6 +184,13 @@ class Settings:
                                                              90 if name == "lat" else 180))
                 return default
             return text
+        if name == "flood_scope":
+            try:
+                return mcbadge_scope.clean_region(value)
+            except ValueError:
+                if default is None:
+                    raise
+                return default
         if name == "quick_messages":
             return clean_quick_messages(value, default)
         if name == "preset":

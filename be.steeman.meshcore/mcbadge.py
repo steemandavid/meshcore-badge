@@ -1174,6 +1174,11 @@ def radio_items():
 def message_items():
     """The rows of "Messaging" (F-DM-2, F-DT-3)."""
     return [
+        {"title": "Flood scope (region)", "name": "flood_scope", "ui": "textarea",
+         "placeholder": "empty = no scope",
+         "note": "The region your messages, adverts and requests are flooded in, as current "
+                 "MeshCore apps do (for example: be). Repeaters that refuse unscoped floods "
+                 "only pass on scoped ones. Empty: unscoped."},
         {"title": "DM attempts", "name": "dm_attempts", "ui": "slider", "min": 1, "max": 4,
          "help": "per route",
          "note": "How often a direct message is sent before the route is given up on. With a "
