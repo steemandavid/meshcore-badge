@@ -34,6 +34,7 @@ def _fresh(keep=False):
 
 def test_reinit_waits_for_a_running_bringup():
     m = _fresh()
+    m._running = True               # the service is on: the watchdog works
     m._bringup_in_progress = True          # the radio init thread is configuring the chip
     m._attempt_reinit(10 ** 12)
     _assert(m._reinit_count == 0, "the watchdog reset the radio under a running bring-up")
@@ -261,6 +262,7 @@ def test_watchdog_confirms_a_silent_chip_before_resetting():
     mm.simulation_mode = False
     try:
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
         m._radio = FakeRadio([0x00, 0x50])        # one failed read, then a healthy chip
         m._rx_watchdog()
@@ -268,21 +270,25 @@ def test_watchdog_confirms_a_silent_chip_before_resetting():
         _assert(m._last_status_byte == 0x50 and m._radio.reads == 2)
         _assert(m.radio_status()["spi_glitches"] == 1)
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
         m._radio = FakeRadio([0x00, 0x00, 0x50])  # two failed reads: still not believed
         m._rx_watchdog()
         _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 3)
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
         m._radio = FakeRadio([0x00] * 6)           # silent for the whole half second: wedged
         m._rx_watchdog()
         _assert(m._reinit_count == 1 and m._spi_glitches == 0)
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
         m._radio = FakeRadio([0x00] * 3 + [0x50])  # silent briefly, then fine again
         m._rx_watchdog()
         _assert(m._reinit_count == 0 and m._spi_glitches == 1 and m._radio.reads == 4)
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
         m._radio = FakeRadio([0x30, 0x30, 0x30, 0x30, 0x30, 0x30])   # standby: re-arm twice
         m._rx_watchdog()
@@ -300,6 +306,7 @@ def test_radio_that_never_brought_up_is_retried():
     mm.simulation_mode = False
     try:
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._running = True
         _assert(m._radio is None and not m._radio_ready)
         m._rx_watchdog()                      # the worker's idle call
@@ -404,6 +411,7 @@ def test_latched_rx_timeout_flag_starts_listening_again():
     mm.simulation_mode = False
     try:
         m = _fresh()
+        m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
         r = Radio(0x0020)
         m._radio = r
@@ -548,6 +556,44 @@ def test_adverts_cannot_rename_without_a_signature():
     m._ingest(advert(1796626050, "old name"), rssi=-61, snr=9)  # older than the last one
     _assert(m.get_contact(pub.hex())["name"] == "amy2")
     print("adverts cannot rename without a signature: ok")
+
+
+
+def test_bringup_respects_stop_and_redoes_for_new_settings():
+    m = _fresh()
+    real_sleep = time.sleep
+    time.sleep = lambda s: None
+    try:
+        ups = []
+        released = []
+        mm.mcbadge_radio.lock_release = lambda who: released.append(who)
+        m._bring_up_radio = lambda: ups.append(1) or True
+        # stop() during the 1 s wait: nothing is brought up
+        m._running = False
+        m._bringup_in_progress = True
+        m._radio_init_thread()
+        _assert(ups == [] and m._bringup_in_progress is False)
+        # new settings while a bring-up runs: one more round afterwards
+        m._running = True
+
+        def up_and_change():
+            ups.append(1)
+            if len(ups) == 1:
+                m._spawn_radio_init()           # restart() for a new preset, mid bring-up
+            return True
+        m._bring_up_radio = up_and_change
+        m._bringup_in_progress = True
+        m._spawn_secret_precompute = lambda: None
+        m._radio_init_thread()
+        _assert(len(ups) == 2, ups)
+        # a failed start keeps the service on, for the watchdog to try again
+        m._bring_up_radio = lambda: False
+        m._bringup_in_progress = True
+        m._radio_init_thread()
+        _assert(m._running is True and released, "claim handed back, service still on")
+    finally:
+        time.sleep = real_sleep
+    print("bring-up respects stop and redoes for new settings: ok")
 
 
 if __name__ == "__main__":

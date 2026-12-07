@@ -256,6 +256,20 @@ def test_new_node_notification():
     print("new node notification: ok")
 
 
+
+def test_imported_channel_options_are_checked():
+    m = _fresh(unset_clock=False)
+    _assert(m.set_channel_opt("Public", "retention_d", "7")[0] and m.retention_days("Public") == 7)
+    _assert(not m.set_channel_opt("Public", "retention_d", "a week")[0])
+    _assert(not m.set_channel_opt("Public", "bogus", 1)[0])
+    # a value stored by an older version or a hand-edited file does not stop the app
+    with mm._PrefsEdit() as (p, ed):
+        ed.put_dict("channel_opts", {"Public": {"retention_d": "x"}})
+    again = _fresh(unset_clock=False, keep=True)
+    _assert(again.retention_days("Public") == again.get_setting("retention_d"))
+    print("imported channel options are checked: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

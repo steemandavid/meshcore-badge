@@ -203,6 +203,8 @@ RETRY_AFTER_MS = 15000      # no ack (DM) / no repeater echo (channel) within th
 DM_MAX_SENDS = 4            # attempts 0..3 -- MeshCore keeps the attempt in 2 bits
 DM_MIN_SENDS = 1            # so "attempts" can be set from 1 to DM_MAX_SENDS
 CH_MAX_SENDS = 3
+SEEN_MAX = 256              # packet hashes and messages remembered against duplicates: on a busy
+                           # camp mesh 64 let our own channel echo come back as a new message
 TX_SILENT_HOLDS = 5         # how often a packet waits for a silent chip before it is dropped
 MAX_TEXT_LEN = 150          # characters per message, the same limit as the official app
 
@@ -338,6 +340,7 @@ class MeshCoreManager:
         self._recent_order = []                  # key FIFO, to cap _recent
         self._keygen_running = False             # a first-run keygen thread is working
         self._bringup_in_progress = False        # guard: one radio bring-up thread at a time
+        self._bringup_again = False             # settings changed during a bring-up: redo it
         self._secrets_thread_running = False     # guard: one contact-secret precompute thread
         self._dirty_history = set()              # contact pubkey_hex with unsaved DM history
         self._unread = {}                        # channel name / contact pubkey_hex -> unread count
@@ -369,7 +372,10 @@ class MeshCoreManager:
         self._clock = mcbadge_clock.Clock()   # the real time, learned from adverts
         self._next_retention_ms = None         # when apply_retention() last ran (ticks)
         self._load_channel_histories()
-        self.apply_retention()
+        try:
+            self.apply_retention()
+        except Exception as e:                   # bad stored data must not stop the app
+            print("MeshCore: retention at start-up:", repr(e))
 
     # --- settings ------------------------------------------------------------ #
     @staticmethod
@@ -1148,7 +1154,10 @@ class MeshCoreManager:
         """Start a radio bring-up thread, but only ONE at a time -- double-tapping the service
         toggle / Restart radio must not stack two threads hitting the shared SX1262 concurrently."""
         if self._bringup_in_progress:
-            print("MeshCoreManager: radio bring-up already in progress, ignoring")
+            # A restart for new settings (preset, power) must not be lost: the running
+            # bring-up does one more round when it is done.
+            self._bringup_again = True
+            print("MeshCoreManager: radio bring-up already in progress, once more after it")
             return
         self._bringup_in_progress = True
         self._spawn(self._radio_init_thread, (), "radio init")
@@ -1327,25 +1336,46 @@ class MeshCoreManager:
 
     def _radio_init_thread(self):
         import time
-        time.sleep(1)
-        ok = False
-        try:
-            ok = self._bring_up_radio()
+        while True:
+            self._bringup_again = False
+            time.sleep(1)
+            if not self._running:
+                # stop() came during the wait: do not claim and arm a radio nobody wants
+                self._bringup_in_progress = False
+                return
+            ok = False
+            try:
+                ok = self._bring_up_radio()
+            except Exception as e:
+                print("MeshCoreManager: radio init failed:", repr(e))
+            if ok and not self._running:
+                # stopped while the chip was being set up: stop() could not sleep it yet
+                self._sleep_radio()
+                ok = False
             if not ok:
-                self._running = False
-        except Exception as e:
-            print("MeshCoreManager: radio init failed:", repr(e))
-            self._running = False
-        finally:
-            self._bringup_in_progress = False
-            # A bring-up that failed clears _running directly, so stop() early-returns and
-            # would never hand the radio back -- give it up here instead, or a badge that
-            # cannot start its radio would hold the claim against every other LoRa app.
-            # Harmless when we never got the claim: release() ignores a non-holder.
-            if not ok:
+                # Hand the claim back (another LoRa app may want the radio). The service stays
+                # on: the watchdog tries again with its back-off, instead of the radio staying
+                # off until someone turns the service off and on (the toggle still said on).
+                self._radio_ready = False
                 mcbadge_radio.lock_release("meshcore")
+                print("MeshCoreManager: radio did not start; the watchdog will try again")
+            if not (self._bringup_again and self._running):
+                break
+            print("MeshCoreManager: settings changed during the bring-up: once more")
+        self._bringup_in_progress = False
         # warm per-contact shared secrets off the UI/RX path (avoids the first-DM freeze/stall)
         self._spawn_secret_precompute()
+
+    def _sleep_radio(self):
+        self._radio_ready = False
+        try:
+            self._radio_lock.acquire()
+            try:
+                self._radio.sleep(retainConfig=False)
+            finally:
+                self._radio_lock.release()
+        except Exception as e:
+            print("MeshCoreManager: radio sleep error:", repr(e))
 
     def restart(self):
         """Recover a wedged radio: stop, reset via CH32, and re-init (from the UI)."""
@@ -1587,8 +1617,8 @@ class MeshCoreManager:
         an SPI glitch on the LCD-shared bus can drop it to STANDBY (DIO1 never rises -> silently
         deaf) or wedge it entirely (GetStatus returns 0x00 = unresponsive on SPI). A standby
         gets a light re-arm; a hard wedge (0x00) or a persistent problem gets a full re-init."""
-        if simulation_mode:
-            return
+        if simulation_mode or not self._running:
+            return               # stopped: no re-init that would claim the radio again
         self._check_rf_switch()
         import time
         now = time.ticks_ms()
@@ -1697,8 +1727,8 @@ class MeshCoreManager:
         on.  Backing off turns an unrecoverable radio into a quiet one instead of a badge
         that black-screens itself."""
         import time
-        if self._bringup_in_progress:
-            return      # another thread is mid bring-up; the watchdog will look again
+        if self._bringup_in_progress or not self._running:
+            return      # another thread is mid bring-up, or the service was stopped
         # (None = no re-init yet, or "hurry": 0 was a real tick value, and between days 6.2
         # and 12.4 of uptime ticks_diff(now, 0) is negative, which blocked every re-init)
         if (self._last_reinit_ms is not None
@@ -2012,7 +2042,7 @@ class MeshCoreManager:
             return False
         self._recent[key] = ts
         self._recent_order.append(key)
-        while len(self._recent_order) > 64:
+        while len(self._recent_order) > SEEN_MAX:
             self._recent.pop(self._recent_order.pop(0), None)
         return False
 
@@ -2022,7 +2052,7 @@ class MeshCoreManager:
             return False
         self._seen.append(h)
         self._seen_set.add(h)
-        if len(self._seen) > 64:
+        if len(self._seen) > SEEN_MAX:
             self._seen_set.discard(self._seen.pop(0))
         return True
 
@@ -3102,8 +3132,32 @@ class MeshCoreManager:
         except Exception:
             return default
 
+    @staticmethod
+    def _clean_channel_opt(key, value):
+        """A channel option as it is stored, or ValueError (an imported file is not trusted)."""
+        if key == "muted":
+            return bool(value)
+        if key == "retention_d":
+            if value is None or value == "":
+                return None
+            days = int(value)                    # also "7" from a hand-edited file
+            if not 0 <= days <= 3650:
+                raise ValueError("retention: 0 to 3650 days")
+            return days
+        if key == "scope":
+            if value is None:
+                return ""
+            if not isinstance(value, str) or len(value) > 32:
+                raise ValueError("scope: a short region name")
+            return value
+        raise ValueError("unknown channel option %r" % (key,))
+
     def set_channel_opt(self, name, key, value):
-        """A per-channel option in the preferences: muted, retention_d. Returns (ok, err)."""
+        """A per-channel option in the preferences: muted, retention_d, scope. Returns (ok, err)."""
+        try:
+            value = self._clean_channel_opt(key, value)
+        except (ValueError, TypeError) as e:
+            return (False, str(e))
         try:
             with _PrefsEdit() as (p, ed):
                 opts = dict(p.get_dict("channel_opts", {}) or {})
@@ -3125,7 +3179,11 @@ class MeshCoreManager:
 
     def retention_days(self, name=None):
         """Days a channel's messages are kept (its own value, else the global one). 0 = always."""
-        return self.get_channel_opt(name, "retention_d", None) or self.get_setting("retention_d")
+        try:
+            own = int(self.get_channel_opt(name, "retention_d", None) or 0)
+        except (ValueError, TypeError):
+            own = 0                              # a damaged value: the global one applies
+        return own or self.get_setting("retention_d")
 
     def rename_channel(self, old, new):
         """Rename a private channel (its name is only a label). Returns (ok, err)."""
@@ -3532,8 +3590,9 @@ class MeshCoreManager:
                     else:
                         skipped += 1
             for name, value in (data.get("channel_opts") or {}).items():
-                for key, v in (value or {}).items():
-                    self.set_channel_opt(name, key, v)
+                for key, v in (value or {}).items() if isinstance(value, dict) else ():
+                    if not self.set_channel_opt(name, key, v)[0]:
+                        skipped += 1
             for name, value in (data.get("settings") or {}).items():
                 if name in mcbadge_settings.DEFAULTS and self.set_setting(name, value)[0]:
                     changed += 1
