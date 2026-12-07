@@ -2969,6 +2969,25 @@ class MeshCoreManager:
         self._reset_path(pubkey_hex, "forgotten")
         self._notify("contacts", pubkey_hex)
 
+    # --- drafts (F-UX-4) ------------------------------------------------------ #
+    def get_draft(self, key):
+        """The unsent text of a chat (a channel name or a contact's key), kept while the badge
+        runs: leaving a chat does not throw away what you were typing."""
+        return (getattr(self, "_drafts", None) or {}).get(key) or ""
+
+    def set_draft(self, key, text):
+        drafts = getattr(self, "_drafts", None)
+        if drafts is None:
+            drafts = self._drafts = {}
+        text = (text or "").strip() and (text or "")
+        if text:
+            changed = drafts.get(key) != text
+            drafts[key] = text
+        else:
+            changed = drafts.pop(key, None) is not None
+        if changed:
+            self._notify("unread", (key,))      # the Chats list shows the draft
+
     # --- distance and direction (F-MP-1) ------------------------------------- #
     def _position_of(self, rec):
         """(lat, lon) a contact or node advertised; a contact's own copy first."""

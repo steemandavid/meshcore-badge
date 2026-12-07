@@ -214,7 +214,8 @@ class MeshCoreHome(Activity):
                 icon = lv.SYMBOL.CALL if c["kind"] == "dm" else self._channel_icon(c["key"])
                 self._row(("chat", c["key"]), self.chats_list, c["title"],
                           lambda k=c["key"], kind=c["kind"]: self._open_chat(k, kind),
-                          sub=c["last_text"] or "no messages yet", badge=c["unread"], icon=icon)
+                          sub=("Draft: " + m.get_draft(c["key"])) if m.get_draft(c["key"])
+                          else (c["last_text"] or "no messages yet"), badge=c["unread"], icon=icon)
         self._rebuild(self.chats_list, _fill)
 
     @staticmethod

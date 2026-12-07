@@ -90,8 +90,12 @@ class ChatActivity(Activity):
         self.input_ta.set_placeholder_text("Message %s..." % self.title)
         self.input_ta.set_one_line(True)
         self.input_ta.set_width(lv.pct(100))
+        draft = MeshCoreManager.get_instance().get_draft(self.key)
+        if draft:
+            self.input_ta.set_text(draft)          # what you were typing when you left
         self.input_ta.set_max_length(MAX_TEXT_LEN)     # the counter shows how much is left
         self.input_ta.add_event_cb(lambda e: self._update_counter(), lv.EVENT.VALUE_CHANGED, None)
+        self._update_counter()                     # a restored draft counts too
 
         self.keyboard = MposKeyboard(col)
         self.keyboard.set_textarea(self.input_ta)
@@ -312,6 +316,7 @@ class ChatActivity(Activity):
             notice("Could not send: " + err)     # the text stays in the input
             return
         self.input_ta.set_text("")
+        MeshCoreManager.get_instance().set_draft(self.key, "")
         self._update_counter()
         self.keyboard.hide_keyboard()
         if self.is_dm:
@@ -350,6 +355,11 @@ class ChatActivity(Activity):
     def onPause(self, screen):
         super().onPause(screen)
         InputManager.set_drawer_open_disabled(False)
+        try:
+            if self.input_ta is not None and self.key:
+                MeshCoreManager.get_instance().set_draft(self.key, self.input_ta.get_text())
+        except Exception as e:
+            print("MeshCore: draft not kept:", repr(e))
         if self.manager is not None and self._sub is not None:
             self.manager.remove_subscriber(self._sub)
             self._sub = None
