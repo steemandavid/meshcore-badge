@@ -1069,6 +1069,8 @@ class SettingsListActivity(Activity):
 
     def _shown(self, item):
         v = self._value(item)
+        if v in (None, "") and item.get("empty"):
+            return item["empty"]                # what an empty value means, e.g. "off"
         for lbl, value in item.get("options", ()):
             if str(value) == str(v):
                 return lbl
@@ -1175,7 +1177,7 @@ def message_items():
     """The rows of "Messaging" (F-DM-2, F-DT-3)."""
     return [
         {"title": "Flood scope (region)", "name": "flood_scope", "ui": "textarea",
-         "placeholder": "empty = no scope",
+         "placeholder": "empty = no scope", "empty": "off (unscoped)",
          "note": "The region your messages, adverts and requests are flooded in, as current "
                  "MeshCore apps do (for example: be). Repeaters that refuse unscoped floods "
                  "only pass on scoped ones. Empty: unscoped."},
