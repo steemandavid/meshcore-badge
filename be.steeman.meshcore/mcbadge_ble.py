@@ -69,6 +69,7 @@ class BleTransport:
         self._pending = None
         self._secrets = {}
         self._bonds_dirty = False
+        self._notes = []               # IRQ messages, printed by pump: no output inside the stack
         self._load_bonds()
         if bluetooth is None:
             raise OSError("no bluetooth on this platform")
@@ -114,7 +115,11 @@ class BleTransport:
         return {"connected": self.conn is not None, "paired": self.paired,
                 "mtu": self.mtu, "app": self.c.app_name if self.conn is not None else ""}
 
-    # --- IRQ: short, only bookkeeping and queueing ------------------------------ #
+    def _note(self, text):
+        if len(self._notes) < 16:
+            self._notes.append(text)
+
+    # --- IRQ: short, only bookkeeping and queueing; never prints ---------------- #
     def _irq(self, event, data):
         if event == _IRQ_CENTRAL_CONNECT:
             self.conn = data[0]
@@ -122,13 +127,13 @@ class BleTransport:
             self.encrypted = self.paired = False
             self._pending = None
             self.c.set_connected(True)
-            print("MeshCore BLE: phone connected")
+            self._note("phone connected")
         elif event == _IRQ_CENTRAL_DISCONNECT:
             self.conn = None
             self.encrypted = self.paired = False
             self._pending = None
             self.c.set_connected(False)
-            print("MeshCore BLE: phone disconnected")
+            self._note("phone disconnected")
             self._advertise()
         elif event == _IRQ_GATTS_WRITE:
             conn, handle = data[0], data[1]
@@ -140,10 +145,10 @@ class BleTransport:
             conn, encrypted, authenticated, bonded, key_size = data
             self.encrypted = bool(encrypted)
             self.paired = bool(authenticated)
-            print("MeshCore BLE: encrypted=%s authenticated=%s bonded=%s" % (
-                encrypted, authenticated, bonded))
+            self._note("encrypted=%s authenticated=%s bonded=%s" % (encrypted, authenticated, bonded))
         elif event == _IRQ_PASSKEY_ACTION:
             conn, action, passkey = data
+            self._note("pairing, passkey action %d" % action)
             if action == _PASSKEY_ACTION_DISPLAY:
                 self.ble.gap_passkey(conn, action, self.pin)
             else:
@@ -207,6 +212,8 @@ class BleTransport:
     def pump(self):
         """Handle received commands and send what is waiting. True when it did something."""
         did = self.c.poll()
+        while self._notes:
+            print("MeshCore BLE:", self._notes.pop(0))
         if self._bonds_dirty:
             self._bonds_dirty = False
             self._save_bonds()
