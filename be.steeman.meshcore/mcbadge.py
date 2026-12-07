@@ -653,6 +653,7 @@ class MeshCoreHome(Activity):
         self.share_qr_btn = button(tab, "Share my contact (QR)", self._share_contact)
 
         button(tab, "Restart radio", self._restart_radio)
+        button(tab, "Packet log", lambda: self.startActivity(Intent(activity_class=PacketLogActivity)))
 
         button(tab, "Messaging settings", self._open_message_settings)
         button(tab, "Notifications & adverts", self._open_notify_settings)
@@ -1050,6 +1051,61 @@ class MeshCoreHome(Activity):
 # --------------------------------------------------------------------------- #
 # Settings: a list of rows, each one edited with the OS's InputActivity
 # --------------------------------------------------------------------------- #
+class PacketLogActivity(Activity):
+    """The packets the radio heard, newest first (F-RD-5): route, type, path, size and signal,
+    marked "decoded" when this app understood it (an advert, a message for us, an answer).
+    Kept in memory, the last 100. Refreshed at most every 2 s while it is on screen."""
+
+    def __init__(self):
+        super().__init__()
+        self.text = None
+        self.head = None
+        self._sub = None
+        self._timer = None
+        self._dirty = True
+
+    def onCreate(self):
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(4, 0)
+        self.head = label(col, "Packet log", lv.font_montserrat_16)
+        self.text = label(col, "", lv.font_montserrat_12)
+        self.setContentView(col)
+
+    def onResume(self, screen):
+        super().onResume(screen)
+        self._dirty = True
+        self._sub = lambda ev, data: self._on_event(ev)
+        MeshCoreManager.get_instance().add_subscriber(self._sub)
+        self._timer = lv.timer_create(lambda t: self._tick(), 2000, None)
+        self._tick()
+
+    def onPause(self, screen):
+        super().onPause(screen)
+        if self._sub is not None:
+            MeshCoreManager.get_instance().remove_subscriber(self._sub)
+            self._sub = None
+        if self._timer is not None:
+            self._timer.delete()
+            self._timer = None
+
+    def _on_event(self, event):
+        if event == "packet":
+            self._dirty = True          # drawn by the timer, on the UI thread
+
+    def _tick(self):
+        if not self._dirty or self.text is None:
+            return
+        self._dirty = False
+        m = MeshCoreManager.get_instance()
+        pkts = m.get_packets()
+        s = m.radio_status()
+        self.head.set_text("Packet log: %d received, %d sent" % (s.get("rx_count") or 0,
+                                                                  s.get("tx_count") or 0))
+        self.text.set_text("\n".join(pkts) if pkts else "Nothing heard yet.")
+
+
 class SearchActivity(Activity):
     """The messages that match a search (F-UX-5); a tap opens the chat. Extras: query."""
 

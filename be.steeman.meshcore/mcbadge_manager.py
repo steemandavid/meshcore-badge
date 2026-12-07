@@ -1722,8 +1722,10 @@ class MeshCoreManager:
         else:
             summary = pkt.summary()
             print("MeshCore packet #%d: %s  hex=%s" % (self._count, summary, msg.hex()))
-        # always keep a raw log line
-        self._log("#%d %s" % (self._count, pkt.summary()))
+            # always keep a raw log line (the Packet log screen shows them, F-RD-5)
+            self._log("#%d %s" % (self._count, summary))
+            return
+        self._log("#%d %s  decoded" % (self._count, pkt.summary()))
 
     def _dup_message(self, key, ts, window=0):
         """True if this message was already shown -- i.e. it is a RESEND of one.
