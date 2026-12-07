@@ -32,8 +32,11 @@ def _assert(c, m=""):
         raise AssertionError(m)
 
 
-def _fresh(unset_clock=True):
+def _fresh(unset_clock=True, keep=False):
+    """A new manager; `keep` = the same badge rebooted, else a badge without app data."""
     M._instance = None
+    if not keep:
+        mm.reset_desktop_prefs()
     m = M.get_instance()
     if unset_clock:                          # the badge as it boots: no time at all
         m._wall_s = lambda: 100
@@ -92,22 +95,22 @@ def test_sorting_and_renaming():
     _assert(m.set_setting("chats_sort", "bogus")[0] is False)
     # renaming: a private channel only
     _assert(m.create_private_channel("crew")[0])
-    _group(m, m.get_channel("crew"), "amy", "secret", 6)
-    m._bump_unread("crew")
+    _group(m, m.get_channel("crew"), "amy", "secret", 6)   # one unread
     _assert(m.set_channel_opt("crew", "muted", True)[0])
     ok, err = m.rename_channel("crew", "night shift")
     _assert(ok, err)
     _assert(m.get_channel("crew") is None and m.get_channel("night shift") is not None)
     _assert(m.get_channel("night shift").kind == "private")
     _assert([x["text"] for x in m.get_messages("night shift")] == ["secret"])
-    _assert(m.get_unread("night shift") == 1 and m.is_muted("night shift"))
+    _assert(m.get_unread("night shift") == 1 and m.is_muted("night shift"),
+            (m.get_unread("night shift"), m.is_muted("night shift")))
     _assert(m.channel_uri("night shift").startswith("meshcore://channel/add?name=night+shift&secret="))
     _assert(not m.rename_channel("#zulu", "x")[0])
     _assert(not m.rename_channel("night shift", "#x")[0])
     _assert(not m.rename_channel("night shift", "zulu")[0], "taken (ignoring the #)")
     _assert(not m.rename_channel("night shift", "x" * 24)[0])
-    again = _fresh()
-    _assert(again.add_channel("night shift", m.get_channel("night shift").psk_b64)[0])
+    again = _fresh(keep=True)
+    _assert(again.get_channel("night shift") is not None, "the renamed channel came back")
     _assert([x["text"] for x in again.get_messages("night shift")] == ["secret"])
     print("sorting and renaming: ok")
 
@@ -202,7 +205,8 @@ def test_export_import():
     ok, info = m.export_config(path)
     _assert(ok, info)
     data = json.load(open(path))
-    _assert("identity_prv" not in json.dumps(data) and data["contacts"][0]["fav"] is True)
+    amy = [c for c in data["contacts"] if c.get("pubkey", c.get("key")) == PUB or c.get("name") == "amy"]
+    _assert("identity_prv" not in json.dumps(data) and amy and amy[0]["fav"] is True, data["contacts"])
     _assert(data["settings"]["dm_attempts"] == 2 and data["channel_opts"]["crew"]["muted"] is True)
     other = _fresh()
     ok, summary = other.import_config(path)

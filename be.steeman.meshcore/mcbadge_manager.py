@@ -116,6 +116,15 @@ class _MemoryPrefs:
 _FALLBACK_PREFS = None       # one shared in-memory store where mpos is unavailable (desktop)
 
 
+def reset_desktop_prefs():
+    """Tests: start from empty in-memory preferences, as a badge with no app data would. The
+    default channel is not seeded there (the tests count channels)."""
+    global _FALLBACK_PREFS
+    _FALLBACK_PREFS = _MemoryPrefs()
+    _FALLBACK_PREFS.data["channels_seeded"] = True
+_SHARED_PREFS = None         # the one SharedPreferences object of this app (see _prefs)
+
+
 class _DummyLock:
     """No-op lock for desktop simulation / ports without _thread."""
     def acquire(self, *a):
@@ -123,6 +132,41 @@ class _DummyLock:
 
     def release(self):
         pass
+
+
+try:
+    import _thread as _th
+    _PREFS_LOCK = _th.allocate_lock()
+except Exception:
+    _PREFS_LOCK = _DummyLock()
+
+
+class _PrefsEdit:
+    """`with _PrefsEdit() as (prefs, ed):` one change of the preferences file, under a lock.
+
+    MicroPythonOS's SharedPreferences writes the whole file from the object's own copy, and
+    each Editor starts from a copy of that. Two threads that each changed their own copy lost
+    one of the changes (a favourite, a server timestamp). All code now shares one object
+    (_prefs) and changes it inside this lock: read what you change inside the block, through
+    `prefs`, so it is current."""
+
+    def __enter__(self):
+        _PREFS_LOCK.acquire()
+        try:
+            self.prefs = MeshCoreManager._prefs()
+            self.ed = self.prefs.edit()
+        except Exception:
+            _PREFS_LOCK.release()
+            raise
+        return self.prefs, self.ed
+
+    def __exit__(self, typ, value, tb):
+        try:
+            if typ is None:
+                self.ed.commit()
+        finally:
+            _PREFS_LOCK.release()
+        return False
 
 
 MAX_PACKETS = 100       # raw log cap
@@ -238,6 +282,7 @@ BLE_MIN_INTERNAL_FREE = 70000
 class MeshCoreManager:
 
     _instance = None
+    _identity_cache = None       # (pub, prv); set again in __init__
 
     @classmethod
     def get_instance(cls):
@@ -315,11 +360,12 @@ class MeshCoreManager:
         self._last_hist_flush_ms = 0              # rate limit for channel-history writes
         self._last_advert_ms = None               # last (manual or automatic) advert
         self._advert_thread_running = False       # guard: one advert signer at a time
+        self._identity_cache = None              # (pub, prv) once read from the preferences
+        self._store = mcbadge_store.Store(self._history_dir())
         self._load_channels()
         self._seed_default_channels()
         self._load_contacts()
-        self._settings = mcbadge_settings.Settings(self._prefs())
-        self._store = mcbadge_store.Store(self._history_dir())
+        self._settings = mcbadge_settings.Settings(self._prefs(), lock=_PREFS_LOCK)
         self._clock = mcbadge_clock.Clock()   # the real time, learned from adverts
         self._next_retention_ms = None         # when apply_retention() last ran (ticks)
         self._load_channel_histories()
@@ -328,9 +374,15 @@ class MeshCoreManager:
     # --- settings ------------------------------------------------------------ #
     @staticmethod
     def _prefs():
+        """The app's preferences: one object for the whole app, read from flash once. Reads
+        are dictionary lookups; changes go through _PrefsEdit."""
+        global _SHARED_PREFS
+        if _SHARED_PREFS is not None:
+            return _SHARED_PREFS
         try:
             from mpos import SharedPreferences
-            return SharedPreferences(NICKNAME_PREFS)
+            _SHARED_PREFS = SharedPreferences(NICKNAME_PREFS)
+            return _SHARED_PREFS
         except Exception:
             global _FALLBACK_PREFS
             if _FALLBACK_PREFS is None:
@@ -592,8 +644,7 @@ class MeshCoreManager:
         if self._compat_autodisabled:
             return True
         try:
-            from mpos import SharedPreferences
-            prefs = SharedPreferences(NICKNAME_PREFS)
+            prefs = self._prefs()
             if prefs.get_bool(COMPAT_AUTODISABLE_PREF, False):
                 return False        # already applied once; the user's choice stands now
         except Exception as e:
@@ -606,11 +657,10 @@ class MeshCoreManager:
 
         was_enabled = self.is_service_enabled()
         try:
-            ed = prefs.edit()
-            if was_enabled:
-                ed.put_bool("service_enabled", False)
-            ed.put_bool(COMPAT_AUTODISABLE_PREF, True)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                if was_enabled:
+                    ed.put_bool("service_enabled", False)
+                ed.put_bool(COMPAT_AUTODISABLE_PREF, True)
         except Exception as e:
             print("MeshCoreManager: compat autodisable write failed:", repr(e))
             return False
@@ -631,8 +681,7 @@ class MeshCoreManager:
     def is_service_enabled(self):
         """Whether the MeshCore radio service should run (persisted, default off)."""
         try:
-            from mpos import SharedPreferences
-            return SharedPreferences(NICKNAME_PREFS).get_bool("service_enabled", False)
+            return self._prefs().get_bool("service_enabled", False)
         except Exception:
             return False
 
@@ -640,10 +689,8 @@ class MeshCoreManager:
         """Persist the toggle and start/stop the radio live (no reboot needed)."""
         on = bool(on)
         try:
-            from mpos import SharedPreferences
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_bool("service_enabled", on)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_bool("service_enabled", on)
         except Exception as e:
             print("MeshCore: set_service_enabled error:", repr(e))
         if on:
@@ -654,8 +701,7 @@ class MeshCoreManager:
 
     def nickname(self):
         try:
-            from mpos import SharedPreferences
-            n = SharedPreferences(NICKNAME_PREFS).get_string("nickname", "")
+            n = self._prefs().get_string("nickname", "")
             if n:
                 return n
         except Exception:
@@ -678,10 +724,8 @@ class MeshCoreManager:
         if not name:
             return False
         try:
-            from mpos import SharedPreferences
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_string("nickname", name)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_string("nickname", name)
             return True
         except Exception as e:
             print("MeshCore: set_nickname error:", repr(e))
@@ -690,15 +734,19 @@ class MeshCoreManager:
     # --- identity (Ed25519 keypair) ---------------------------------------- #
     def get_identity(self):
         """Return (pubkey32, prv64) for this node, or (None, None) if not generated."""
+        ident = self._identity_cache
+        if ident is not None:
+            return ident               # asked for every packet: no hex decoding each time
         try:
             import binascii
-            from mpos import SharedPreferences
-            p = SharedPreferences(NICKNAME_PREFS)
+            p = self._prefs()
             pub = p.get_string("identity_pub", "")
             prv = p.get_string("identity_prv", "")
             if pub and prv:
                 # MicroPython's unhexlify needs bytes (CPython also accepts str)
-                return binascii.unhexlify(pub.encode()), binascii.unhexlify(prv.encode())
+                ident = (binascii.unhexlify(pub.encode()), binascii.unhexlify(prv.encode()))
+                self._identity_cache = ident
+                return ident
         except Exception as e:
             print("MeshCore: get_identity error:", repr(e))
         return None, None
@@ -724,11 +772,10 @@ class MeshCoreManager:
             return None
         try:
             import binascii
-            from mpos import SharedPreferences
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_string("identity_pub", binascii.hexlify(pub).decode())
-            ed.put_string("identity_prv", binascii.hexlify(prv).decode())
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_string("identity_pub", binascii.hexlify(pub).decode())
+                ed.put_string("identity_prv", binascii.hexlify(prv).decode())
+            self._identity_cache = None
             print("MeshCore: identity generated, node id 0x%02x" % pub[0])
         except Exception as e:
             print("MeshCore: save identity error:", repr(e))
@@ -755,8 +802,7 @@ class MeshCoreManager:
     def _name_from_identity(self, pub):
         """Give an unnamed node a name derived from its brand-new key (badge_d5e4)."""
         try:
-            from mpos import SharedPreferences
-            current = SharedPreferences(NICKNAME_PREFS).get_string("nickname", "")
+            current = self._prefs().get_string("nickname", "")
         except Exception:
             current = ""
         if current and current != "badge":      # the user picked a name -- leave it alone
@@ -908,8 +954,7 @@ class MeshCoreManager:
     # --- channel management ------------------------------------------------- #
     def _load_channels(self):
         try:
-            from mpos import SharedPreferences
-            saved = SharedPreferences(NICKNAME_PREFS).get_list("channels", []) or []
+            saved = self._prefs().get_list("channels", []) or []
         except Exception as e:
             print("MeshCore: load channels error:", repr(e))
             saved = []
@@ -929,8 +974,7 @@ class MeshCoreManager:
         Guarded by a flag rather than "is it missing?", so that deleting it makes it stay
         deleted instead of coming back on the next boot."""
         try:
-            from mpos import SharedPreferences
-            p = SharedPreferences(NICKNAME_PREFS)
+            p = self._prefs()
             if p.get_bool("channels_seeded", False):
                 return
         except Exception as e:
@@ -943,10 +987,8 @@ class MeshCoreManager:
             self._save_channels()
             print("MeshCore: joined #%s (default channel)" % DEFAULT_CHANNEL)
         try:
-            from mpos import SharedPreferences
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_bool("channels_seeded", True)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_bool("channels_seeded", True)
         except Exception as e:
             print("MeshCore: seed flag error:", repr(e))
 
@@ -956,13 +998,11 @@ class MeshCoreManager:
 
     def _save_channels(self):
         try:
-            from mpos import SharedPreferences
             custom = [{"name": c.name, "psk": c.psk_b64}
                       for c in self._channels
                       if c.name != PUBLIC_CHANNEL.name and c.psk_b64]
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_list("channels", custom)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_list("channels", custom)
         except Exception as e:
             print("MeshCore: save channels error:", repr(e))
 
@@ -2619,9 +2659,10 @@ class MeshCoreManager:
     # --- contact / history persistence (SharedPreferences) ----------------- #
     def _load_contacts(self):
         try:
-            from mpos import SharedPreferences
-            p = SharedPreferences(NICKNAME_PREFS)
+            p = self._prefs()
             saved = p.get_dict("contacts", {}) or {}
+            # Until 0.9.3 the DM histories lived in the preferences file: move them to their
+            # own files once (atomic, and no longer rewritten with every setting).
             histories = p.get_dict("dm_history", {}) or {}
         except Exception as e:
             print("MeshCore: load contacts error:", repr(e))
@@ -2641,13 +2682,23 @@ class MeshCoreManager:
                     "path": self._unhex(entry.get("path")),
                     "path_raw": entry.get("path_raw", 0),
                 }
-                self._dm_messages[pub_hex] = list(histories.get(pub_hex, []))
+                if pub_hex in histories:
+                    self._dm_messages[pub_hex] = list(histories.get(pub_hex) or [])
+                    self._store.save("dm-" + pub_hex, self._dm_messages[pub_hex])
+                else:
+                    self._dm_messages[pub_hex] = list(self._store.load("dm-" + pub_hex, []) or [])
             except Exception as e:
                 print("MeshCore: skipping bad contact %r: %s" % (pub_hex, e))
+        if histories:
+            try:
+                with _PrefsEdit() as (_, ed):
+                    ed.put_dict("dm_history", {})     # empty: not moved again
+                print("MeshCore: %d DM histories moved to their own files" % len(histories))
+            except Exception as e:
+                print("MeshCore: DM history move error:", repr(e))
 
     def _save_contacts(self):
         try:
-            from mpos import SharedPreferences
             data = {}
             for h, c in self._contacts.items():
                 entry = {"name": c["name"], "type": c.get("type", ADV_TYPE_CHAT)}
@@ -2658,9 +2709,8 @@ class MeshCoreManager:
                     entry["path"] = path.hex()
                     entry["path_raw"] = c.get("path_raw") or len(path)
                 data[h] = entry
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_dict("contacts", data)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_dict("contacts", data)
         except Exception as e:
             print("MeshCore: save contacts error:", repr(e))
 
@@ -2683,23 +2733,11 @@ class MeshCoreManager:
         for pub_hex in pending:
             if pub_hex not in self._contacts:
                 continue
-            try:
-                from mpos import SharedPreferences
-                ed = SharedPreferences(NICKNAME_PREFS).edit()
-                ed.put_dict_item("dm_history", pub_hex, self._dm_messages.get(pub_hex, []))
-                ed.commit()
-            except Exception as e:
-                print("MeshCore: save history error:", repr(e))
+            self._store.save("dm-" + pub_hex, self._dm_messages.get(pub_hex, []))
 
     def _delete_history(self, pubkey_hex):
         self._dirty_history.discard(pubkey_hex)
-        try:
-            from mpos import SharedPreferences
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.remove_dict_item("dm_history", pubkey_hex)
-            ed.commit()
-        except Exception as e:
-            print("MeshCore: delete history error:", repr(e))
+        self._store.remove("dm-" + pubkey_hex)
 
     def _post_new_node_notification(self, name, hops):
         """F-NT-3, off by default: a chat node heard for the first time since the start. One
@@ -2980,14 +3018,12 @@ class MeshCoreManager:
     def set_channel_opt(self, name, key, value):
         """A per-channel option in the preferences: muted, retention_d. Returns (ok, err)."""
         try:
-            p = self._prefs()
-            opts = dict(p.get_dict("channel_opts", {}) or {})
-            entry = dict(opts.get(name) or {})
-            entry[key] = value
-            opts[name] = entry
-            ed = p.edit()
-            ed.put_dict("channel_opts", opts)
-            ed.commit()
+            with _PrefsEdit() as (p, ed):
+                opts = dict(p.get_dict("channel_opts", {}) or {})
+                entry = dict(opts.get(name) or {})
+                entry[key] = value
+                opts[name] = entry
+                ed.put_dict("channel_opts", opts)
         except Exception as e:
             print("MeshCore: channel option error:", repr(e))
             return (False, str(e))
@@ -3025,13 +3061,11 @@ class MeshCoreManager:
         self._store.save("ch-" + new, self._messages.get(new, []))
         self._store.remove("ch-" + old)
         try:
-            p = self._prefs()
-            opts = dict(p.get_dict("channel_opts", {}) or {})
-            if old in opts:
-                opts[new] = opts.pop(old)
-                ed = p.edit()
-                ed.put_dict("channel_opts", opts)
-                ed.commit()
+            with _PrefsEdit() as (p, ed):
+                opts = dict(p.get_dict("channel_opts", {}) or {})
+                if old in opts:
+                    opts[new] = opts.pop(old)
+                    ed.put_dict("channel_opts", opts)
         except Exception as e:
             print("MeshCore: channel option move error:", repr(e))
         self._save_channels()
@@ -3471,7 +3505,6 @@ class MeshCoreManager:
         try:
             import binascii
             import json
-            from mpos import SharedPreferences
             path = "%s/%s" % (self._mount_sd(), name)
             with open(path, "r") as f:
                 data = json.load(f)
@@ -3479,12 +3512,12 @@ class MeshCoreManager:
             prv = binascii.unhexlify(data["private_key"].encode())
             if len(pub) != 32 or len(prv) != 64:
                 return (False, "not an identity backup file")
-            ed = SharedPreferences(NICKNAME_PREFS).edit()
-            ed.put_string("identity_pub", pub.hex())
-            ed.put_string("identity_prv", prv.hex())
-            if data.get("name"):
-                ed.put_string("nickname", data["name"])
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_string("identity_pub", pub.hex())
+                ed.put_string("identity_prv", prv.hex())
+                if data.get("name"):
+                    ed.put_string("nickname", data["name"])
+            self._identity_cache = None
             print("MeshCore: identity imported, node id 0x%02x" % pub[0])
             self._identity_changed()
             self._notify("identity", pub)
@@ -3776,12 +3809,10 @@ class MeshCoreManager:
 
     def _put_dict_item(self, key, item, value):
         try:
-            p = self._prefs()
-            d = dict(p.get_dict(key, {}) or {})
-            d[item] = value
-            ed = p.edit()
-            ed.put_dict(key, d)
-            ed.commit()
+            with _PrefsEdit() as (p, ed):
+                d = dict(p.get_dict(key, {}) or {})
+                d[item] = value
+                ed.put_dict(key, d)
             return (True, None)
         except Exception as e:
             return (False, str(e))
@@ -3837,9 +3868,8 @@ class MeshCoreManager:
         while len(names) > self.MAX_SERVER_NAMES:
             names.pop(next(iter(names)))
         try:
-            ed = self._prefs().edit()
-            ed.put_dict("server_names", names)
-            ed.commit()
+            with _PrefsEdit() as (_, ed):
+                ed.put_dict("server_names", names)
         except Exception as e:
             print("MeshCore: server names not saved:", repr(e))
 

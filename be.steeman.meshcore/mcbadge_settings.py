@@ -81,8 +81,11 @@ class Settings:
     and edit() -> editor(put_int, put_string, put_bool, put_list, put_dict, commit).
     """
 
-    def __init__(self, prefs):
+    def __init__(self, prefs, lock=None):
+        """`lock`: given when `prefs` is the app's one shared preferences object, which other
+        threads change too (see mcbadge_manager._PrefsEdit); every change then holds it."""
         self._prefs = prefs
+        self._lock = lock
 
     def get(self, name):
         """The setting, or its default when it is missing or not valid."""
@@ -104,12 +107,13 @@ class Settings:
             cleaned = self._clean(name, value, None)
         except ValueError as e:
             return (False, str(e) or "invalid value")
+        if self._lock is not None:
+            self._lock.acquire()
         try:
             # The OS's SharedPreferences writes the whole file from this object's copy of
-            # it. The manager saves channels, contacts and the rest through fresh objects,
-            # so this long-lived one is stale: without a reload, changing a setting put back
-            # the file as it was at start-up (an imported channel was lost that way).
-            if hasattr(self._prefs, "load"):
+            # it. A private object would be stale (the manager writes channels, contacts and
+            # the rest), so reload it first; the shared one, under its lock, is current.
+            if self._lock is None and hasattr(self._prefs, "load"):
                 self._prefs.load()
             ed = self._prefs.edit()
             if typ is int:
@@ -126,6 +130,9 @@ class Settings:
             ed.commit()
         except Exception as e:
             return (False, str(e))
+        finally:
+            if self._lock is not None:
+                self._lock.release()
         return (True, None)
 
     def _read(self, name, typ, default):

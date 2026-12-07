@@ -32,8 +32,10 @@ SRV = SRV_PUB.hex()
 SECRET = mc.shared_secret(ME_PRV, SRV_PUB)
 
 
-def _fresh():
+def _fresh(keep=False):
     M._instance = None
+    if not keep:
+        mm.reset_desktop_prefs()
     m = M.get_instance()
     m.get_identity = lambda: (ME_PUB, ME_PRV)
     m._nodes[SRV] = {"pubkey": SRV, "id": SRV[:2], "name": "REP", "type": 2}
@@ -188,7 +190,7 @@ def test_timestamps_never_go_back_across_a_reboot():
     _queued(m, PAYLOAD_TYPE_ANON_REQ)
     sent = m.server(SRV)["last_ts"]
     _assert(sent == 1796626077)
-    m2 = _fresh()                                  # rebooted: RAM is gone, the preferences not
+    m2 = _fresh(keep=True)                         # rebooted: RAM is gone, the preferences not
     _assert(m2.server(SRV) is None)
     m2.now_s = lambda: None
     real_time = time.time

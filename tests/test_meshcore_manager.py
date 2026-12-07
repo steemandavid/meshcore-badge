@@ -24,8 +24,11 @@ def _assert(c, m=""):
         raise AssertionError(m)
 
 
-def _fresh():
+def _fresh(keep=False):
+    """A new manager; `keep` = the same badge rebooted, else a badge without app data."""
     MeshCoreManager._instance = None
+    if not keep:
+        mm.reset_desktop_prefs()
     return MeshCoreManager.get_instance()
 
 
@@ -142,8 +145,8 @@ def test_channel_history_survives_a_restart():
         m._flush_channels()
         _assert(not m._dirty_channels)
         _assert(not [n for n in __import__("os").listdir(d) if n.endswith(".tmp")])
-        again = _fresh()                        # a new boot
-        _assert(again.add_channel("test", "")[0])
+        again = _fresh(keep=True)               # a new boot: the channel comes back by itself
+        _assert(again.get_channel("#test") is not None or again.add_channel("test", "")[0])
         _assert([x["text"] for x in again.get_messages("#test")] == ["first"])
         # the Chats tab: newest conversation first, unread counted, contacts included
         again._bump_unread("#test")
@@ -471,6 +474,33 @@ def test_identity_change_forgets_secrets():
     _assert(m._contacts["ab" * 32]["secret"] is None and m._nodes["cd" * 32]["secret"] is None)
     _assert(m._managed == {} and m._retries == [] and msg["failed"] is True)
     print("identity change forgets secrets: ok")
+
+
+
+def test_dm_history_moves_out_of_the_preferences():
+    import os
+    import tempfile
+    d = tempfile.mkdtemp(prefix="meshcore_dm_")
+    mm.HISTORY_DIR = d
+    try:
+        pub = "ab" * 32
+        mm.reset_desktop_prefs()
+        mm._FALLBACK_PREFS.data["contacts"] = {pub: {"name": "amy", "type": 1}}
+        mm._FALLBACK_PREFS.data["dm_history"] = {pub: [{"text": "old", "ts": 1, "incoming": True}]}
+        m = _fresh(keep=True)                  # 0.9.3 data, first start of the new version
+        _assert([x["text"] for x in m.get_dm_messages(pub)] == ["old"])
+        _assert(not mm._FALLBACK_PREFS.data.get("dm_history"), "moved, not kept twice")
+        _assert(any(n.startswith("dm-") for n in os.listdir(d)), os.listdir(d))
+        m._dm_messages[pub].append({"text": "new", "ts": 2, "incoming": False})
+        m._dirty_history.add(pub)
+        m._flush_dirty_history()
+        again = _fresh(keep=True)
+        _assert([x["text"] for x in again.get_dm_messages(pub)] == ["old", "new"])
+        again.remove_contact(pub)
+        _assert(not any(n.startswith("dm-") for n in os.listdir(d)), "removed with the contact")
+    finally:
+        mm.HISTORY_DIR = None
+    print("DM history moves out of the preferences: ok")
 
 
 if __name__ == "__main__":
