@@ -96,6 +96,48 @@ def test_answer_inside_a_path_return():
     print("answer inside a path return: ok")
 
 
+def test_telemetry_lpp():
+    # what the firmware's CayenneLPP writes: voltage 4.07 V and the MCU temperature on
+    # channel 1, a sensor on channel 2 (-5.2 C, 65.5 %, 1013.2 hPa), GPS, then cipher padding
+    lpp = (bytes([1, 116, 0x01, 0x97]) + bytes([1, 103, 0x00, 0xEB]) +
+           bytes([2, 103]) + struct.pack(">h", -52) + bytes([2, 104, 131]) +
+           bytes([2, 115]) + struct.pack(">H", 10132) +
+           bytes([3, 136]) + (510234).to_bytes(3, "big") + (35178).to_bytes(3, "big") +
+           (1250).to_bytes(3, "big"))
+    pt = struct.pack("<I", 77) + lpp + b"\x00" * 7
+    d = rq.parse_telemetry(pt)
+    _assert(d["ts"] == 77 and len(d["records"]) == 6, d)
+    lines = rq.format_telemetry(d)
+    _assert(lines[:5] == ["Voltage: 4.07 V", "Temperature: 23.5 C", "Temperature (ch 2): -5.2 C",
+                          "Humidity (ch 2): 65.5 %", "Pressure (ch 2): 1013.2 hPa"], lines)
+    _assert(lines[5] == "GPS (ch 3): 51.0234, 3.5178, 12 m", lines)
+    # an unknown type ends the list (its size is not known), a short record is dropped
+    _assert(len(rq.parse_lpp(bytes([1, 116, 1, 151, 1, 250, 9, 9]))) == 1)
+    _assert(rq.parse_lpp(bytes([1, 116, 1])) == [])
+    _assert(rq.format_telemetry({"records": []}) == ["No telemetry"])
+    _assert(rq.telemetry_request_data() == b"\x00" * 4)
+
+
+def test_neighbours():
+    data = rq.neighbours_request_data(count=11, offset=0, order=rq.ORDER_NEWEST, nonce=b"abcd")
+    # the firmware reads payload[1..10] after the type: version, count, offset, order, prefix len
+    _assert(data == bytes([0, 11, 0, 0, 0, 6]) + b"abcd", data)
+    # the answer as the firmware builds it: total int16, count, then prefix 6, ago 4, snr 1
+    entries = [(bytes.fromhex("72b5ba5f7801"), 42, 31), (bytes.fromhex("d747aabbccdd"), 4000, -18)]
+    pt = struct.pack("<IhH", 55, 14, 2)
+    for pre, ago, snr in entries:
+        pt += pre + struct.pack("<Ib", ago, snr)
+    d = rq.parse_neighbours(pt + b"\x00" * 9)
+    _assert(d["ts"] == 55 and d["total"] == 14 and len(d["entries"]) == 2, d)
+    _assert(d["entries"][1] == {"prefix": "d747aabbccdd", "ago_s": 4000, "snr": -4.5}, d)
+    names = {"72b5ba5f7801": "BE-DDR-ON4BDS"}
+    lines = rq.format_neighbours(d, names.get)
+    _assert(lines == ["14 neighbours, newest 2", "BE-DDR-ON4BDS  SNR 7.8, 42s ago",
+                      "d747aabb  SNR -4.5, 1h ago"], lines)
+    _assert(rq.parse_neighbours(b"\x00" * 5) is None)
+    _assert(rq.format_neighbours({"total": 0, "entries": []}) == ["0 neighbours"])
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

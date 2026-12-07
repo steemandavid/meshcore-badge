@@ -2998,21 +2998,28 @@ class MeshCoreManager:
         if e is None:
             node = self._nodes.get(pubkey_hex) or self._contacts.get(pubkey_hex) or {}
             e = {"pubkey": pubkey_hex, "id": pubkey_hex[:2],
-                 "name": node.get("name") or pubkey_hex[:2], "type": node.get("type"),
+                 "name": node.get("name"), "type": node.get("type"),
                  "secret": None, "perms": 0, "admin": False, "role": "not logged in",
                  "path": None, "path_raw": 0, "pending": [], "await": None, "last_ts": 0,
                  "stats": None, "owner": None, "raw": None, "last": None}
             self._managed[pubkey_hex] = e
         return e
 
-    @staticmethod
-    def _next_ts(entry):
+    def _next_ts(self, entry):
         """A timestamp for a packet to this server: the real time when we know it, and always
-        higher than the last one (the server refuses a login with an older timestamp)."""
+        higher than the last one we sent it, also across a reboot. The server silently drops a
+        login with a timestamp it has seen before, and right after a boot, before the clock is
+        known, time.time() counts from 2000: far below what we sent while the time was known."""
         import time
-        ts = MeshCoreManager.get_instance().now_s() or int(time.time())
-        ts = max(ts, (entry.get("last_ts") or 0) + 1)
+        floor = entry.get("last_ts") or 0
+        if not floor:
+            try:
+                floor = int(self._get_dict("server_ts").get(entry["pubkey"]) or 0)
+            except Exception:
+                floor = 0
+        ts = max(self.now_s() or int(time.time()), floor + 1)
         entry["last_ts"] = ts
+        self._put_dict_item("server_ts", entry["pubkey"], ts)
         return ts
 
     def _send_server_packet(self, e, payload_type, payload):
@@ -3135,6 +3142,16 @@ class MeshCoreManager:
         elif kind == mcbadge_req.REQ_GET_OWNER:
             e["owner"] = mcbadge_req.parse_owner(pt)
             e["last"] = "owner"
+            if e["owner"] and e["owner"].get("name") and not e.get("name"):
+                e["name"] = e["owner"]["name"]      # not heard since boot: now we know its name
+        elif kind == mcbadge_req.REQ_GET_TELEMETRY:
+            e["telemetry"] = mcbadge_req.parse_telemetry(pt)
+            e["last"] = "telemetry"
+        elif kind == mcbadge_req.REQ_GET_NEIGHBOURS:
+            e["neighbours"] = mcbadge_req.parse_neighbours(pt)
+            e["last"] = "neighbours" if e["neighbours"] else "raw"
+            if e["last"] == "raw":
+                e["raw"] = {"ts": ts, "req": kind, "data": pt[4:]}
         else:
             e["raw"] = {"ts": ts, "req": kind, "data": pt[4:]}
             e["last"] = "raw"
@@ -3214,6 +3231,22 @@ class MeshCoreManager:
 
     def get_node(self, pubkey_hex):
         return self._nodes.get(pubkey_hex)
+
+    def name_by_prefix(self, prefix_hex):
+        """The name of a node whose public key starts with prefix_hex: a contact, a node
+        heard this session, or this badge. None when unknown or not unique."""
+        prefix_hex = (prefix_hex or "").lower()
+        if not prefix_hex:
+            return None
+        pub, _ = self.get_identity()
+        if pub is not None and bytes(pub).hex().startswith(prefix_hex):
+            return self.nickname() or "this badge"
+        names = {}
+        for table in (self._nodes, self._contacts):
+            for k, v in table.items():
+                if k.startswith(prefix_hex) and v.get("name"):
+                    names[k] = v["name"]
+        return list(names.values())[0] if len(names) == 1 else None
 
     def get_channels(self):
         return list(self._channels)

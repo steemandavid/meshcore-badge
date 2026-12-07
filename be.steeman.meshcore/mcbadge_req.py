@@ -135,6 +135,146 @@ def format_stats(d):
     return lines
 
 
+# --- telemetry: Cayenne LPP, big-endian ([channel][type][value]...) ------------- #
+# type: (name, size, divisor, signed, unit), from the firmware's LPPDataHelpers.h
+LPP_TYPES = {
+    0: ("Digital in", 1, 1, False, ""), 1: ("Digital out", 1, 1, False, ""),
+    2: ("Analog in", 2, 100, True, ""), 3: ("Analog out", 2, 100, True, ""),
+    100: ("Sensor", 4, 1, False, ""), 101: ("Light", 2, 1, False, " lx"),
+    102: ("Presence", 1, 1, False, ""), 103: ("Temperature", 2, 10, True, " C"),
+    104: ("Humidity", 1, 2, False, " %"), 113: ("Acceleration", 6, 1000, True, " G"),
+    115: ("Pressure", 2, 10, False, " hPa"), 116: ("Voltage", 2, 100, False, " V"),
+    117: ("Current", 2, 1000, True, " A"), 118: ("Frequency", 4, 1, False, " Hz"),
+    120: ("Percentage", 1, 1, False, " %"), 121: ("Altitude", 2, 1, True, " m"),
+    125: ("Concentration", 2, 1, False, " ppm"), 128: ("Power", 2, 1, False, " W"),
+    130: ("Distance", 4, 1000, False, " m"), 131: ("Energy", 4, 1000, False, " kWh"),
+    132: ("Direction", 2, 1, False, " deg"), 133: ("Unix time", 4, 1, False, ""),
+    134: ("Gyro", 6, 100, True, " deg/s"), 135: ("Colour", 3, 1, False, ""),
+    136: ("GPS", 9, 1, True, ""), 142: ("Switch", 1, 1, False, ""),
+}
+TELEM_CHANNEL_SELF = 1
+
+
+def _lpp_int(b, signed):
+    v = 0
+    for x in b:
+        v = (v << 8) | x
+    if signed and b and v & (1 << (len(b) * 8 - 1)):
+        v -= 1 << (len(b) * 8)
+    return v
+
+
+def parse_lpp(data):
+    """Cayenne LPP records as (channel, type, name, value, unit). value is a float, a tuple
+    for the multi-axis types and GPS (lat, lon, alt). Stops at channel 0 (the zero padding
+    of the cipher), at an unknown type (its size is not known) and at a short record."""
+    out = []
+    i = 0
+    data = bytes(data)
+    while i + 2 <= len(data):
+        ch, t = data[i], data[i + 1]
+        if ch == 0 or t not in LPP_TYPES:
+            break
+        name, size, div, signed, unit = LPP_TYPES[t]
+        if i + 2 + size > len(data):
+            break
+        raw = data[i + 2:i + 2 + size]
+        if t == 136:
+            value = (_lpp_int(raw[0:3], True) / 10000.0, _lpp_int(raw[3:6], True) / 10000.0,
+                     _lpp_int(raw[6:9], True) / 100.0)
+        elif size == 6:
+            value = tuple(_lpp_int(raw[k:k + 2], True) / div for k in (0, 2, 4))
+        elif t == 135:
+            value = tuple(raw)
+        else:
+            value = _lpp_int(raw, signed) / div
+        out.append((ch, t, name, value, unit))
+        i += 2 + size
+    return out
+
+
+def parse_telemetry(pt):
+    """The answer to REQ_GET_TELEMETRY: [echoed timestamp 4][Cayenne LPP]."""
+    if len(pt) < 4:
+        return None
+    return {"ts": struct.unpack_from("<I", pt, 0)[0], "records": parse_lpp(pt[4:])}
+
+
+def telemetry_request_data():
+    """The 4 bytes after the type: the first is the inverse of a permission mask (0 = all
+    the server allows us), the rest reserved."""
+    return b"\x00\x00\x00\x00"
+
+
+def format_telemetry(d):
+    lines = []
+    for ch, t, name, value, unit in d.get("records") or []:
+        where = "" if ch == TELEM_CHANNEL_SELF else " (ch %d)" % ch
+        if t == 136:
+            text = "%.4f, %.4f, %.0f m" % value
+        elif isinstance(value, tuple):
+            text = ", ".join("%g" % v for v in value) + unit
+        elif t == 116:
+            text = "%.2f%s" % (value, unit)
+        elif t in (0, 1, 102, 142, 100, 133):
+            text = "%d%s" % (value, unit)
+        else:
+            text = "%.1f%s" % (value, unit)
+        lines.append("%s%s: %s" % (name, where, text))
+    return lines or ["No telemetry"]
+
+
+# --- neighbours ------------------------------------------------------------- #
+NEIGHBOURS_PREFIX_LEN = 6
+NEIGHBOURS_MAX = 11           # what fits the firmware's 130-byte results buffer at 6 + 5 bytes
+ORDER_NEWEST, ORDER_OLDEST, ORDER_STRONGEST, ORDER_WEAKEST = 0, 1, 2, 3
+
+
+def neighbours_request_data(count=NEIGHBOURS_MAX, offset=0, order=ORDER_NEWEST,
+                            prefix_len=NEIGHBOURS_PREFIX_LEN, nonce=b"\x00\x00\x00\x00"):
+    """[version 0][count][offset 2, LE][order][pubkey prefix length][random 4]."""
+    return struct.pack("<BBHBB", 0, count, offset, order, prefix_len) + bytes(nonce)[:4]
+
+
+def parse_neighbours(pt, prefix_len=NEIGHBOURS_PREFIX_LEN):
+    """The answer to REQ_GET_NEIGHBOURS: [echoed timestamp 4][total 2][count 2] then per
+    neighbour [pubkey prefix][heard seconds ago 4][SNR x 4, signed 1]."""
+    if len(pt) < 8:
+        return None
+    ts, total, count = struct.unpack_from("<IhH", pt, 0)
+    entries = []
+    i = 8
+    size = prefix_len + 5
+    for _ in range(count):
+        if i + size > len(pt):
+            break
+        ago, snr = struct.unpack_from("<Ib", pt, i + prefix_len)
+        entries.append({"prefix": bytes(pt[i:i + prefix_len]).hex(), "ago_s": ago,
+                        "snr": snr / 4.0})
+        i += size
+    return {"ts": ts, "total": total, "entries": entries}
+
+
+def ago_text(s):
+    if s < 60:
+        return "%ds" % s
+    if s < 3600:
+        return "%dm" % (s // 60)
+    if s < 86400:
+        return "%dh" % (s // 3600)
+    return "%dd" % (s // 86400)
+
+
+def format_neighbours(d, name_of=None):
+    """name_of(prefix_hex) -> a name or None."""
+    lines = ["%d neighbour%s" % (d["total"], "" if d["total"] == 1 else "s")
+             + ("" if len(d["entries"]) >= d["total"] else ", newest %d" % len(d["entries"]))]
+    for n in d["entries"]:
+        name = (name_of(n["prefix"]) if name_of else None) or n["prefix"][:8]
+        lines.append("%s  SNR %.1f, %s ago" % (name, n["snr"], ago_text(n["ago_s"])))
+    return lines
+
+
 def permissions_text(perms, is_admin=False):
     """The role a server gave us."""
     if is_admin:

@@ -1474,8 +1474,11 @@ class ServerActivity(Activity):
         self.manager = None
         self.state = None
         self.result = None
+        self.title = None
         self.status_btn = None
         self.owner_btn = None
+        self.telem_btn = None
+        self.nbr_btn = None
         self.login_btn = None
         self._busy = False
         self._sub = None
@@ -1491,7 +1494,7 @@ class ServerActivity(Activity):
         col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
         col.set_style_pad_all(6, 0)
         col.set_style_pad_gap(6, 0)
-        label(col, e.get("name") or node.get("name") or "Server", lv.font_montserrat_16)
+        self.title = label(col, e.get("name") or node.get("name") or "Server", lv.font_montserrat_16)
         hint(col, "%s, node %s" % (node.get("type_name") or e.get("type_name") or "server",
                                    (self.pubkey or "?")[:2]))
         self.state = label(col, "", lv.font_montserrat_14)
@@ -1499,6 +1502,10 @@ class ServerActivity(Activity):
         self.login_btn = button(bar, "Log in", self._ask_password, grow=1)
         self.status_btn = button(bar, "Status", lambda: self._ask(mcbadge_req.REQ_GET_STATUS), grow=1)
         self.owner_btn = button(bar, "Owner", lambda: self._ask(mcbadge_req.REQ_GET_OWNER), grow=1)
+        bar = hrow(col)
+        self.telem_btn = button(bar, "Telemetry", lambda: self._ask(
+            mcbadge_req.REQ_GET_TELEMETRY, mcbadge_req.telemetry_request_data()), grow=1)
+        self.nbr_btn = button(bar, "Neighbours", self._ask_neighbours, grow=1)
         self.result = label(col, "")
         hint(col, "This app only reads from a server, also when the password makes it "
                   "administrator. Requests go over the air: an answer takes some seconds.")
@@ -1545,15 +1552,21 @@ class ServerActivity(Activity):
             o = e["owner"]
             lines = ["Firmware %s" % o.get("firmware"), "Name %s" % o.get("name"),
                      "Owner: %s" % (o.get("owner") or "not set")]
+        elif e.get("last") == "telemetry" and e.get("telemetry"):
+            lines = mcbadge_req.format_telemetry(e["telemetry"])
+        elif e.get("last") == "neighbours" and e.get("neighbours"):
+            lines = mcbadge_req.format_neighbours(e["neighbours"], m.name_by_prefix)
         elif e.get("last") == "raw" and e.get("raw"):
             lines = ["Answer (%d bytes): %s" % (len(e["raw"]["data"]), e["raw"]["data"].hex()[:48])]
-        for b in (self.status_btn, self.owner_btn):
+        for b in (self.status_btn, self.owner_btn, self.telem_btn, self.nbr_btn):
             if e.get("secret") is None:
                 b.add_state(lv.STATE.DISABLED)
             else:
                 b.remove_state(lv.STATE.DISABLED)
+        title = e.get("name") or (m.get_node(self.pubkey) or {}).get("name") or "Server"
         self.update_ui_threadsafe_if_foreground(
-            lambda: (self.state.set_text(state), self.result.set_text("\n".join(lines))))
+            lambda: (self.title.set_text(title), self.state.set_text(state),
+                     self.result.set_text("\n".join(lines))))
 
     def _on_event(self, event, data):
         if event == "server" and data and data[0] == self.pubkey:
@@ -1596,8 +1609,13 @@ class ServerActivity(Activity):
         finally:
             self._busy = False
 
-    def _ask(self, req_type):
-        ok, err = MeshCoreManager.get_instance().server_request(self.pubkey, req_type)
+    def _ask_neighbours(self):
+        import os
+        self._ask(mcbadge_req.REQ_GET_NEIGHBOURS,
+                  mcbadge_req.neighbours_request_data(nonce=os.urandom(4)))
+
+    def _ask(self, req_type, data=b""):
+        ok, err = MeshCoreManager.get_instance().server_request(self.pubkey, req_type, data)
         if not ok:
             notice(err or "Could not ask")
 

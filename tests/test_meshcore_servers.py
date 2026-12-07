@@ -116,6 +116,7 @@ def test_login_and_answers():
     _assert(rq.format_stats(e["stats"])[1] == "Up 16d 03h 54m")
     # the owner, answered inside a PATH return (the route was forgotten, so we flooded)
     m.server(SRV)["path"] = None
+    m.server(SRV)["name"] = None          # not heard since boot: the owner answer names it
     _assert(m.server_request(SRV, rq.REQ_GET_OWNER)[0])
     req = rq.decode_envelope(_queued(m, PAYLOAD_TYPE_REQ), SRV_PUB[0], [(ME_PUB, SECRET)])[1]
     ots = struct.unpack_from("<I", req, 0)[0]
@@ -123,6 +124,25 @@ def test_login_and_answers():
               rssi=-60, snr=8)
     _assert(m.server(SRV)["owner"] == {"ts": ots, "firmware": "v1.18.0", "name": "REP", "owner": ""},
              m.server(SRV).get("owner"))
+    _assert(m.server(SRV)["name"] == "REP")
+    # telemetry and neighbours, answered along the route
+    m.server(SRV)["path"], m.server(SRV)["path_raw"] = bytes([0xAA]), 1
+    for req_type, data, body, last in (
+            (rq.REQ_GET_TELEMETRY, rq.telemetry_request_data(), bytes([1, 116, 1, 151]), "telemetry"),
+            (rq.REQ_GET_NEIGHBOURS, rq.neighbours_request_data(nonce=b"wxyz"),
+             struct.pack("<hH", 1, 1) + SRV_PUB[:6] + struct.pack("<Ib", 9, 20), "neighbours")):
+        _assert(m.server_request(SRV, req_type, data)[0])
+        raw, due = m._tx_queue.pop(0)
+        hops = raw[1] & 63
+        req = rq.decode_envelope(raw[2 + hops:], SRV_PUB[0], [(ME_PUB, SECRET)])[1]
+        rts, rtype = struct.unpack_from("<IB", req, 0)
+        _assert(rtype == req_type and req[5:5 + len(data)] == data, req)
+        m._ingest(_response(_answer(struct.pack("<I", rts) + body, 0)), rssi=-60, snr=8)
+        _assert(m.server(SRV)["last"] == last, m.server(SRV))
+    _assert(rq.format_telemetry(m.server(SRV)["telemetry"]) == ["Voltage: 4.07 V"])
+    _assert(rq.format_neighbours(m.server(SRV)["neighbours"], m.name_by_prefix)
+            == ["1 neighbour", "REP  SNR 5.0, 9s ago"])
+    _assert(m.name_by_prefix(ME_PUB[:3].hex()) == m.nickname())
     # an answer to a question we do not remember: kept raw, not crashed on
     m._ingest(_response(_answer(struct.pack("<I", 999) + b"abc", 0)), rssi=-60, snr=8)
     _assert(m.server(SRV)["last"] == "raw" and m.server(SRV)["raw"]["ts"] == 999)
@@ -155,6 +175,36 @@ def test_password_is_kept_sealed():
     m.get_identity = lambda: (None, None)
     _assert(m.seal("x") is None and m.server_password(SRV) is None)
     print("password sealed: ok")
+
+
+def test_timestamps_never_go_back_across_a_reboot():
+    """Right after a boot the badge does not know the time and time.time() counts from 2000;
+    the server drops a login whose timestamp it has seen before, without a word."""
+    import time
+    mm._FALLBACK_PREFS = None                      # empty preferences
+    m = _fresh()
+    m.now_s = lambda: 1796626077                   # the time is known: from adverts
+    _assert(m.server_login(SRV, "pw")[0])
+    _queued(m, PAYLOAD_TYPE_ANON_REQ)
+    sent = m.server(SRV)["last_ts"]
+    _assert(sent == 1796626077)
+    m2 = _fresh()                                  # rebooted: RAM is gone, the preferences not
+    _assert(m2.server(SRV) is None)
+    m2.now_s = lambda: None
+    real_time = time.time
+    time.time = lambda: 849941870                  # what the badge says before it knows the time
+    try:
+        _assert(m2.server_login(SRV, "pw")[0])
+    finally:
+        time.time = real_time
+    _queued(m2, PAYLOAD_TYPE_ANON_REQ)
+    _assert(m2.server(SRV)["last_ts"] == sent + 1, m2.server(SRV)["last_ts"])
+    # a server never heard since the boot has no name until it tells us
+    m3 = _fresh()
+    del m3._nodes[SRV]
+    m3._server_entry(SRV)
+    _assert(m3.server(SRV)["name"] is None)
+    print("timestamps across a reboot: ok")
 
 
 if __name__ == "__main__":
