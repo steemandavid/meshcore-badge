@@ -37,7 +37,8 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
 - **Position, backup** — a position in your advert; settings (never your keys) to and from the
   SD card (FAT32; the card must not be exFAT).
 - **Repeaters and room servers** — log in with a password (kept sealed on the badge), read a
-  repeater's status and its owner information. This app only reads from a server, also when the
+  repeater's status, telemetry (battery, temperature, GPS, other sensors), its neighbours and its
+  owner information. This app only reads from a server, also when the
   password makes it administrator.
 - **Radio presets** — the presets published by the MeshCore project (EU/UK (Narrow) by default),
   or your own frequency, bandwidth, spreading factor, coding rate and power. Changed live.
@@ -136,7 +137,7 @@ be.steeman.meshcore/          # the app payload — exactly what ships in the .m
   mcbadge_chat.py           # one conversation: channels and DMs
   mcbadge_ui.py             # shared UI building blocks (rows, dialogs)
   mcbadge_manager.py        # radio owner + background service (singleton)
-  mcbadge_req.py            # requests to repeaters and room servers (login, status)
+  mcbadge_req.py            # requests to repeaters and room servers (login, status, telemetry, neighbours)
   mcbadge_packet.py         # packet parse/serialize
   mcbadge_channel.py        # group-channel codec (AES-128 + HMAC)
   mcbadge_crypto.py         # Ed25519 / X25519 (pure-Python)
