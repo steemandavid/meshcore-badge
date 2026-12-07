@@ -222,6 +222,10 @@ COMPAT_AUTODISABLE_PREF = "compat_autodisabled"
 
 
 BLE_START_AFTER_S = 30   # the phone app link starts this long after boot at the earliest
+# Bluetooth takes about 60 KB of internal RAM when it starts, and when it runs short there
+# the badge resets instead of raising an error. Right after boot about 64 KB is free, a
+# minute later 72 KB: start only with this much free.
+BLE_MIN_INTERNAL_FREE = 70000
 
 
 class MeshCoreManager:
@@ -251,6 +255,8 @@ class MeshCoreManager:
         self._companion = None          # the phone app link (F-CP-1), made on the worker
         self._ble = None
         self._ble_failed = False
+        self._ble_low_memory = False
+        self._ble_mem_note_ms = None
         self._jobs = []                 # work that found no thread of its own (_spawn)
         self._sim_started = False
         self._rx_queue = []                      # (raw, rssi, snr) awaiting processing
@@ -1731,13 +1737,23 @@ class MeshCoreManager:
         "name", "failed"}."""
         st = {"on": bool(self.get_setting("companion")), "running": self._ble is not None,
               "connected": False, "paired": False, "app": "", "pin": self.companion_pin(),
-              "name": self._companion_name(), "failed": self._ble_failed}
+              "name": self._companion_name(), "failed": self._ble_failed,
+              "low_memory": self._ble_low_memory}
         if self._ble is not None:
             try:
                 st.update(self._ble.status())
             except Exception:
                 pass
         return st
+
+    @staticmethod
+    def internal_free():
+        """Free internal RAM in bytes (all regions outside the PSRAM), or None off-badge."""
+        try:
+            import esp32
+            return sum(x[1] for x in esp32.idf_heap_info(esp32.HEAP_DATA) if x[0] < 1000000)
+        except Exception:
+            return None
 
     def _companion_name(self):
         return "MeshCore-" + self.nickname()
@@ -1758,6 +1774,13 @@ class MeshCoreManager:
             # once the radio is up and the OS has finished booting (its own threads).
             if (not self._radio_ready or self._bringup_in_progress or not self.has_identity()
                     or self._uptime_s() < BLE_START_AFTER_S):
+                return False
+            free = self.internal_free()
+            self._ble_low_memory = free is not None and free < BLE_MIN_INTERNAL_FREE
+            if self._ble_low_memory:
+                if self._ble_mem_note_ms is None or self._ms_since(self._ble_mem_note_ms) > 60000:
+                    self._ble_mem_note_ms = self._now_ms()
+                    print("MeshCore: phone app link waits for internal RAM (%d bytes free)" % free)
                 return False
             try:
                 if self._companion is None:

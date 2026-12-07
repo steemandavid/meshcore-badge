@@ -1205,6 +1205,8 @@ class PhoneAppActivity(Activity):
             text = "Off."
         elif st["failed"]:
             text = "Bluetooth could not start. Turn it off and on again."
+        elif not st["running"] and st.get("low_memory"):
+            text = "Waiting for free memory (WiFi on?)..."
         elif not st["running"]:
             text = "Starting (after the radio is up)..."
         elif st["connected"]:
