@@ -95,6 +95,12 @@ class Settings:
         except ValueError as e:
             return (False, str(e) or "invalid value")
         try:
+            # The OS's SharedPreferences writes the whole file from this object's copy of
+            # it. The manager saves channels, contacts and the rest through fresh objects,
+            # so this long-lived one is stale: without a reload, changing a setting put back
+            # the file as it was at start-up (an imported channel was lost that way).
+            if hasattr(self._prefs, "load"):
+                self._prefs.load()
             ed = self._prefs.edit()
             if typ is int:
                 ed.put_int(name, cleaned)
