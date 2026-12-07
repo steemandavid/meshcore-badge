@@ -786,8 +786,11 @@ class MeshCoreHome(Activity):
             lambda: self.identity_label.set_text(self.identity_label.get_text() + "\n" + msg))
 
     def _advertise_now(self):
-        menu("Advertise", [("Everyone (via repeaters)", lambda: self._advertise(True)),
-                           ("Nearby only (zero hop)", lambda: self._advertise(False))])
+        dialog("Everyone: through the repeaters (flood).\nNearby: only nodes that hear "
+               "this badge directly (zero hop).",
+               [("Everyone", lambda: self._advertise(True), None),
+                ("Nearby", lambda: self._advertise(False), None),
+                ("Cancel", None, None)], "Advertise")
 
     def _advertise(self, flood):
         # signing is slow -> run off the UI thread; ignore re-taps while busy

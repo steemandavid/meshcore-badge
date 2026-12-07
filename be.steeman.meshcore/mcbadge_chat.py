@@ -204,6 +204,10 @@ class ChatActivity(Activity):
 
     def _draw(self, msgs, scroll):
         n = len(msgs)
+        # What you send yourself is read: everything up to it, too (you are looking at it).
+        # Without this, your first message after opening a chat got a "new" line above it.
+        if 0 <= self._shown_n < n and not msgs[-1].get("incoming") and self._read_count < n:
+            self._read_count = n
         if self._rows and n == self._shown_n and not scroll and self._update_rows(msgs):
             return                                   # only a status changed: in place
         append = (self._rows and n == self._shown_n + 1
