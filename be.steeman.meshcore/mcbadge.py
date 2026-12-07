@@ -594,7 +594,7 @@ class MeshCoreHome(Activity):
                 ok.add_state(lv.STATE.DISABLED)
 
         ack.add_event_cb(_on_ack, lv.EVENT.VALUE_CHANGED, None)
-        ok.add_event_cb(lambda e: (self._close_mbox(mbox), _restore_focus()),
+        ok.add_event_cb(lambda e: (mbox.close(), _restore_focus()),
                         lv.EVENT.CLICKED, None)
 
         # Land the focus ring on the checkbox, so arrow-key users reach it first.
@@ -1451,7 +1451,10 @@ def radio_items():
     def set_use(value):
         if value == "custom":
             # start the custom values from what is in use now, so nothing silently changes
-            ok, err = m.set_setting("custom_radio", m.radio())
+            # (without the power: "Transmit power" stays the one setting for it)
+            now = dict(m.radio())
+            now.pop("power", None)
+            ok, err = m.set_setting("custom_radio", now)
             if not ok:
                 return (ok, err)
             return m.set_setting("preset", None)
@@ -1774,7 +1777,7 @@ class ContactActivity(Activity):
         rssi = c.get("rssi") if c.get("rssi") is not None else n.get("rssi")
         snr = c.get("snr") if c.get("snr") is not None else n.get("snr")
         heard = m.since_heard(c if c.get("heard_ms") is not None else n)
-        lat, lon = c.get("lat"), n.get("lat")
+        lat, lon = n.get("lat"), n.get("lon")
         pos = "%s, %s" % (c.get("lat"), c.get("lon")) if c.get("lat") is not None else (
             "%s, %s" % (lat, lon) if lat is not None else "")
         self._row(self.list, "Name", c.get("name"))

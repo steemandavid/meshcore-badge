@@ -16,6 +16,8 @@ rules stay as they are on the badge).
 
 import struct
 
+import mcbadge_channel
+
 # commands (app -> badge)
 CMD_APP_START = 1
 CMD_SEND_TXT_MSG = 2
@@ -404,7 +406,7 @@ class Companion:
             self._err(ERR_UNSUPPORTED)
         elif idx >= len(names):
             self._err(ERR_NOT_FOUND)
-        elif self.m.send_group_text(names[idx], text):
+        elif self.m.send_group_text(names[idx], mcbadge_channel.fit_group_text(self.m.nickname(), text)):
             self._ok()
         else:
             self._err(ERR_BAD_STATE)

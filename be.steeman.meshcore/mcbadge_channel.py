@@ -349,13 +349,42 @@ def _parse_group_text_plaintext(channel, plaintext):
     }
 
 
+MAX_GROUP_BODY = 160      # BaseChatMesh::sendGroupMessage: "sender: text" is cut to MAX_TEXT_LEN
+
+
+def utf8_cut(data, n):
+    """`data` (UTF-8 bytes) cut to at most n bytes without splitting a character."""
+    if len(data) <= n:
+        return data
+    data = data[:n]
+    i = len(data)
+    while i > 0 and (data[i - 1] & 0xC0) == 0x80:        # continuation bytes at the end
+        i -= 1
+    if i > 0 and data[i - 1] >= 0xC0:                   # the lead byte of the last character
+        lead = data[i - 1]
+        need = 2 if lead < 0xE0 else (3 if lead < 0xF0 else 4)
+        if len(data) - (i - 1) < need:
+            data = data[:i - 1]
+    return data
+
+
+def group_text_room(sender_name):
+    """How many bytes of text fit in a channel message after "sender: "."""
+    return MAX_GROUP_BODY - len(("%s: " % sender_name).encode("utf-8"))
+
+
+def fit_group_text(sender_name, text):
+    """`text` cut to what fits after "sender: ", as the firmware does for the phone app."""
+    return utf8_cut(text.encode("utf-8"), max(0, group_text_room(sender_name))).decode("utf-8")
+
+
 def encode_group_text(channel, sender_name, text, timestamp):
     """Build a GRP_TXT packet payload (channel_hash + MAC + ciphertext).
 
     Mirrors BaseChatMesh::sendGroupMessage: plaintext is
     [timestamp:4][txt_type:1=0]["sender: text"] then zero-padded to a 16-byte boundary.
     """
-    body = ("%s: " % sender_name).encode("utf-8") + text.encode("utf-8")
+    body = utf8_cut(("%s: " % sender_name).encode("utf-8") + text.encode("utf-8"), MAX_GROUP_BODY)
     plaintext = struct.pack("<I", timestamp & 0xFFFFFFFF) + bytes([TXT_TYPE_PLAIN]) + body
     pad = (-len(plaintext)) % CIPHER_BLOCK_SIZE
     plaintext += b"\x00" * pad

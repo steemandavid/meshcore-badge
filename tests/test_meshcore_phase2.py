@@ -228,6 +228,8 @@ def test_new_node_notification():
     sys.modules["mpos"] = fake
     try:
         m = _fresh(unset_clock=False)
+        # an earlier test sets quiet hours 22-7 in the shared prefs: after 22:00 this one failed
+        _assert(m.set_setting("quiet_start", 0)[0] and m.set_setting("quiet_end", 0)[0])
         _advert(m, 0x31, 1, "first", REAL)
         _assert(posted == [], "off by default")
         _assert(m.set_setting("notify_new_node", True)[0])

@@ -120,6 +120,9 @@ def test_set_and_roundtrip():
     _assert(ok and s.get("preset") is None)
     r = s.radio()
     _assert(r == {"freq": 869.525, "sf": 9, "bw": 125.0, "cr": 5, "power": 14}, r)
+    # an older custom configuration carried a power: "Transmit power" still rules
+    _assert(s.set("custom_radio", dict(r, power=22))[0] and s.set("tx_power", 10)[0])
+    _assert(s.radio()["power"] == 10, s.radio())
     print("roundtrip: ok")
 
 

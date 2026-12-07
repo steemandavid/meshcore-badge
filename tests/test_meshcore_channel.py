@@ -172,6 +172,21 @@ def test_default_channel_key_is_derived_from_the_name():
     _assert(a.hash == hashlib.sha256(expect[:16]).digest()[0], "channel hash = sha256(key16)[0]")
 
 
+def test_channel_text_fits_one_packet():
+    """name + ": " + text is cut to 160 bytes, as the firmware does: never over the payload limit."""
+    import mcbadge_packet as mp
+    for name, text in (("badge_d747", "x" * 150), ("badge_d747", "\u00e9" * 80), ("n" * 31, "x" * 150)):
+        payload = mc.encode_group_text(mc.PUBLIC_CHANNEL, name, text, 1700000000)
+        _assert(len(payload) <= mp.MAX_PACKET_PAYLOAD, (len(name), len(payload)))
+        got = mc.decode_group_text(payload)
+        _assert(got is not None, "still decodes")
+    _assert(mc.group_text_room("badge_d747") == 148)
+    fit = mc.fit_group_text("badge_d747", "\u00e9" * 80)
+    _assert(fit == "\u00e9" * 74, len(fit))                 # 148 bytes, no half character
+    _assert(mc.utf8_cut("a\u20ac".encode(), 3) == b"a")     # the euro sign takes 3 bytes
+    _assert(mc.utf8_cut("a\u20ac".encode(), 4) == "a\u20ac".encode())
+
+
 def _run_all():
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

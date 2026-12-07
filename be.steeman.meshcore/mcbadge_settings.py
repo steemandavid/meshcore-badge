@@ -218,12 +218,12 @@ class Settings:
     def radio(self):
         """The radio parameters in use: a dict {"freq", "sf", "bw", "cr", "power"}.
 
-        A custom configuration wins over the preset; a preset supplies everything except the
-        transmit power."""
+        A custom configuration wins over the preset; the transmit power is always `tx_power`
+        (a power stored in an older custom configuration is ignored)."""
         custom = self.get("custom_radio")
         if custom and self.get("preset") is None:
             out = dict(custom)
-            out.setdefault("power", self.get("tx_power"))
+            out["power"] = self.get("tx_power")
             return out
         radio = dict(mcbadge_presets.preset_radio(self.get("preset")))
         radio["power"] = self.get("tx_power")

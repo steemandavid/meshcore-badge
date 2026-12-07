@@ -117,11 +117,12 @@ class BleTransport:
         self._advertise()
 
     def _advertise(self):
+        """Also called from the IRQ (disconnect): no output, the note is printed by pump."""
         adv, resp = _adv(self.name)
         try:
             self.ble.gap_advertise(100000, adv_data=adv, resp_data=resp, connectable=True)
         except Exception as e:
-            print("MeshCore BLE: advertise failed:", repr(e))
+            self._note("advertise failed: %r" % (e,))
 
     def stop(self):
         try:

@@ -30,6 +30,7 @@ from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_TRACE,
                              PAYLOAD_TYPE_CONTROL)
 from mcbadge_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
+import mcbadge_channel
 from mcbadge_advert import (parse_advert, build_advert_appdata, advert_signed_message,
                              assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES, ADV_TYPE_ROOM, ADV_TYPE_REPEATER,
                              contact_share_uri, channel_share_uri, parse_channel_uri,
@@ -161,12 +162,13 @@ CH_MAX_SENDS = 3
 MAX_TEXT_LEN = 150          # characters per message, the same limit as the official app
 
 
-def check_text(text):
+def check_text(text, sender=None):
     """None when a text can be sent, else the reason it cannot.
 
     150 characters is the limit the official app imposes; 160 bytes is what the firmware can
     encrypt (MAX_TEXT_LEN). Accented characters and emoji take more than one byte, so both
-    are checked."""
+    are checked. A channel message (`sender` given) carries "sender: " in those 160 bytes,
+    so a long name leaves less room: a longer text would not fit in one packet."""
     text = (text or "").strip()
     if not text:
         return "empty message"
@@ -174,6 +176,10 @@ def check_text(text):
         return "%d characters max" % MAX_TEXT_LEN
     if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         return "%d bytes max (accented characters and emoji count double)" % MAX_TEXT_BYTES
+    if sender is not None:
+        room = mcbadge_channel.group_text_room(sender)
+        if len(text.encode("utf-8")) > room:
+            return "%d bytes max on a channel with your name" % max(0, room)
     return None
 
 
@@ -2146,7 +2152,7 @@ class MeshCoreManager:
         teaches the sender the route to us, so their next message can come direct. One that
         already arrived DIRECT needs no route lesson, so it gets a plain ACK -- sent back
         along the route we learned from them, or flooded if we have not learned one."""
-        if pkt.route_type == ROUTE_TYPE_FLOOD or not self._contacts.get(
+        if pkt.is_route_flood() or not self._contacts.get(
                 got["pubkey"].hex(), {}).get("path"):
             self._send_path_ack(got, pkt)
         else:
@@ -2737,7 +2743,7 @@ class MeshCoreManager:
     # --- send --------------------------------------------------------------- #
     def send_group_text(self, channel_name, text):
         ch = self.get_channel(channel_name)
-        if ch is None or check_text(text) or self._tx_ready():
+        if ch is None or check_text(text, self.nickname()) or self._tx_ready():
             return False
         text = text.strip()
         try:

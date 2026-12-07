@@ -8,6 +8,7 @@ import lvgl as lv
 from mpos import Activity, Intent, MposKeyboard, InputManager
 
 from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
+import mcbadge_channel
 import mcbadge_clock
 from mcbadge_ui import (GREY, ACCENT, narrow_font, focusable, bare, hrow, label, hint, button,
                          refocus, dialog, notice, send_mark)
@@ -93,7 +94,7 @@ class ChatActivity(Activity):
         draft = MeshCoreManager.get_instance().get_draft(self.key)
         if draft:
             self.input_ta.set_text(draft)          # what you were typing when you left
-        self.input_ta.set_max_length(MAX_TEXT_LEN)     # the counter shows how much is left
+        self.input_ta.set_max_length(self._limit())    # the counter shows how much is left
         self.input_ta.add_event_cb(lambda e: self._update_counter(), lv.EVENT.VALUE_CHANGED, None)
         self._update_counter()                     # a restored draft counts too
 
@@ -196,12 +197,20 @@ class ChatActivity(Activity):
         except Exception:
             self._follow = True
 
+    def _limit(self):
+        """Characters allowed: 150, or less on a channel, where "name: " shares 160 bytes."""
+        if self.is_dm:
+            return MAX_TEXT_LEN
+        room = mcbadge_channel.group_text_room(MeshCoreManager.get_instance().nickname())
+        return max(1, min(MAX_TEXT_LEN, room))
+
     def _update_counter(self):
         if self.counter is None or self.input_ta is None:
             return
         n = len(self.input_ta.get_text() or "")
-        self.counter.set_text("%d/%d" % (n, MAX_TEXT_LEN))
-        self.counter.set_style_text_color(lv.color_hex(0xC0392B if n >= MAX_TEXT_LEN else GREY), 0)
+        limit = self._limit()
+        self.counter.set_text("%d/%d" % (n, limit))
+        self.counter.set_style_text_color(lv.color_hex(0xC0392B if n >= limit else GREY), 0)
 
     # --- keyboard ----------------------------------------------------------- #
     def _keyboard_shown(self):
@@ -299,7 +308,7 @@ class ChatActivity(Activity):
         lv.async_call(lambda _: self._apply_quick(text), None)
 
     def _apply_quick(self, text):
-        self.input_ta.set_text(text[:MAX_TEXT_LEN])
+        self.input_ta.set_text(text[:self._limit()])
         self._update_counter()
         self.keyboard.hide_keyboard()
         refocus(self.send_btn)           # one A away from sending
@@ -311,7 +320,8 @@ class ChatActivity(Activity):
         text = self.input_ta.get_text()
         if not text:
             return
-        err = check_text(text) or MeshCoreManager.get_instance().send_problem()
+        m = MeshCoreManager.get_instance()
+        err = check_text(text, None if self.is_dm else m.nickname()) or m.send_problem()
         if err:
             notice("Could not send: " + err)     # the text stays in the input
             return
