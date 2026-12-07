@@ -86,6 +86,12 @@ def test_contacts():
              cp._pad(b"\x72", 64) + cp._pad(b"eve", 32) + struct.pack("<I", 0))
     _assert(_ask(c, frame) == [bytes([0])])
     _assert(m.get_contact(e)["name"] == "eve" and m.contact_route_text(e) == "72")
+    # a route the firmware cannot carry: hash size 4 (reserved), or more than 64 bytes
+    bad = bytearray(frame)
+    bad[35] = (3 << 6) | 1
+    _assert(_ask(c, bytes(bad)) == [bytes([1, cp.ERR_ILLEGAL_ARG])])
+    bad[35] = (2 << 6) | 22
+    _assert(_ask(c, bytes(bad)) == [bytes([1, cp.ERR_ILLEGAL_ARG])])
     print("contacts: ok")
 
 

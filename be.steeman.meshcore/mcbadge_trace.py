@@ -18,6 +18,7 @@ import struct
 
 TRACE_HASH_SIZES = (1, 2, 4, 8)
 MAX_HOPS = 63
+MAX_ROUTE_BYTES = 64       # MAX_PATH_SIZE: the path field of a packet
 
 
 def parse_route_text(text):
@@ -40,6 +41,10 @@ def parse_route_text(text):
         raise ValueError("all hops must have the same length")
     if len(tokens) > MAX_HOPS:
         raise ValueError("at most %d hops" % MAX_HOPS)
+    if len(out) > MAX_ROUTE_BYTES:
+        # a packet's path holds 64 bytes: 64 hops of 1 byte, 32 of 2, 21 of 3
+        size = len(tokens[0]) // 2
+        raise ValueError("at most %d hops of %d bytes" % (MAX_ROUTE_BYTES // size, size))
     return (out, sizes.pop())
 
 

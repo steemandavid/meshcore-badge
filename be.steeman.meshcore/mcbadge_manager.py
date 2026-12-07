@@ -1834,8 +1834,11 @@ class MeshCoreManager:
         """The 6-digit PIN the phone pairs with, made on first use."""
         pin = self.get_setting("companion_pin")
         if not pin or pin < 100000:
-            import os
-            pin = 100000 + int.from_bytes(os.urandom(4), "big") % 900000
+            pin = getattr(self, "_pin_made", None)
+            if pin is None:
+                import os
+                pin = 100000 + int.from_bytes(os.urandom(4), "big") % 900000
+                self._pin_made = pin       # the same PIN this boot, also when it cannot be saved
             self._settings.set("companion_pin", pin)
         return pin
 

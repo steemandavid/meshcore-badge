@@ -1214,6 +1214,8 @@ class PhoneAppActivity(Activity):
                                       (": " + st["app"]) if st["app"] else "")
         else:
             text = "Waiting for a phone."
+        if st.get("refused") and not st["paired"]:
+            text += "\n%d commands ignored: the phone must pair with the PIN." % st["refused"]
         self.state.set_text("%s\nName: %s\nPIN: %06d" % (text, st["name"], st["pin"]))
         self.toggle.get_child(0).set_text("Turn off" if st["on"] else "Turn on")
 

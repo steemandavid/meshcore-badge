@@ -92,6 +92,7 @@ class BleTransport:
         self.paired = False
         self._pending = None
         self._secrets = {}
+        self._order = []               # keys of _secrets, oldest first (dicts keep no order)
         self._bonds_dirty = False
         self._kick = False
         self._conn_ms = 0
@@ -201,22 +202,25 @@ class BleTransport:
     # --- bonds ----------------------------------------------------------------------- #
     def _set_secret(self, sec_type, key, value):
         k = (sec_type, bytes(key))
+        if k in self._secrets:
+            self._order.remove(k)
         if value is None:
             self._secrets.pop(k, None)
         else:
             self._secrets[k] = bytes(value)
-            while len(self._secrets) > MAX_BONDS * 4:
-                self._secrets.pop(next(iter(self._secrets)))
+            self._order.append(k)          # newest last
+            while len(self._order) > MAX_BONDS * 4:
+                self._secrets.pop(self._order.pop(0), None)     # the longest-unused phone
         self._bonds_dirty = True       # written by pump: no file I/O inside the BLE stack
         return True
 
     def _get_secret(self, sec_type, index, key):
         if key is None:
             i = 0
-            for (t, _k), v in self._secrets.items():
-                if t == sec_type:
+            for k in self._order:              # a fixed order while NimBLE counts through
+                if k[0] == sec_type:
                     if i == index:
-                        return v
+                        return self._secrets.get(k)
                     i += 1
             return None
         if sec_type == _SECRET_PEER:
@@ -228,7 +232,10 @@ class BleTransport:
             return
         try:
             for t, k, v in self.store.load(BOND_STORE, []) or []:
-                self._secrets[(t, bytes.fromhex(k))] = bytes.fromhex(v)
+                key = (t, bytes.fromhex(k))
+                if key not in self._secrets:
+                    self._order.append(key)            # saved oldest first
+                self._secrets[key] = bytes.fromhex(v)
         except Exception as e:
             print("MeshCore BLE: bonds not loaded:", repr(e))
 
@@ -236,12 +243,14 @@ class BleTransport:
         if self.store is None:
             return
         try:
-            self.store.save(BOND_STORE, [[t, k.hex(), v.hex()] for (t, k), v in self._secrets.items()])
+            self.store.save(BOND_STORE, [[t, k.hex(), self._secrets[(t, k)].hex()]
+                                         for (t, k) in self._order if (t, k) in self._secrets])
         except Exception as e:
             print("MeshCore BLE: bonds not saved:", repr(e))
 
     def forget_bonds(self):
         self._secrets = {}
+        self._order = []
         if self.store is not None:
             try:
                 self.store.remove(BOND_STORE)

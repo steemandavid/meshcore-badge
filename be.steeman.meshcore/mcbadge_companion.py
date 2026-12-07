@@ -361,9 +361,15 @@ class Companion:
         if plen != OUT_PATH_UNKNOWN and len(f) >= 100:
             size = (plen >> 6) + 1
             hops = plen & 0x3F
+            if size > 3 or hops * size > 64:         # size 4 is reserved; 64 bytes of path
+                self._err(ERR_ILLEGAL_ARG)
+                return
             route = bytes(f[36:36 + hops * size])
             text = ",".join(route[i:i + size].hex() for i in range(0, len(route), size))
-            m.set_contact_path(pub, text)
+            ok, err = m.set_contact_path(pub, text)
+            if not ok:
+                self._err(ERR_ILLEGAL_ARG)
+                return
         self._touch(pub)
         self._ok()
 

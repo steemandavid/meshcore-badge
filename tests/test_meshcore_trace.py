@@ -124,6 +124,20 @@ def test_discover_repeaters():
     print("discover repeaters: ok")
 
 
+
+def test_route_fits_a_packet():
+    import mcbadge_trace as tr
+    _ok = lambda text: len(tr.parse_route_text(text)[0])
+    if True:
+        assert _ok(" ".join(["abcdef"] * 21)) == 63
+        try:
+            tr.parse_route_text(" ".join(["abcdef"] * 22))
+            raise AssertionError("66 bytes of route accepted")
+        except ValueError:
+            pass
+    print("route fits a packet: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
