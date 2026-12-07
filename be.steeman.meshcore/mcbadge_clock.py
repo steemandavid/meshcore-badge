@@ -5,7 +5,10 @@ uptime. And MicroPython on the ESP32 counts its epoch from 2000, also when the c
 time.time() is then 946684800 below the Unix time the mesh uses, and time.localtime() wants
 seconds since 2000 as well. wall_s() and local() are the only places that cross that line. Message times, date lines, retention and quiet hours all need the real time. Nodes that
 do have it (repeaters with GPS or NTP, phones) put a real timestamp in every advert; from two
-independent adverts that agree, the offset between uptime and real time follows.
+adverts of two different nodes that agree, the offset between uptime and real time follows.
+One node alone is not enough: a repeater whose clock is wrong (or someone sending adverts
+with a wrong time) would otherwise set the badge's time by advertising twice. A phone paired
+over Bluetooth sets the time directly (Clock.set).
 
 Nothing here touches hardware, so it is tested on the desktop.
 """
@@ -142,8 +145,10 @@ class Clock:
         self.offset_uptime = None   # the uptime at which the offset was (last) confirmed
         self._samples = []          # offsets seen once, waiting for a second one that agrees
 
-    def observe(self, advert_ts, uptime_s, wall):
-        """Feed in an advert's timestamp. Returns True when the real time became known just now."""
+    def observe(self, advert_ts, uptime_s, wall, source=None):
+        """Feed in an advert's timestamp; `source` is who sent it (a public key). Returns True
+        when the real time became known just now. Two samples only agree when they come from
+        different sources (None counts as a source of its own each time)."""
         if is_real(wall):
             return False                    # the OS knows the time; nothing to learn
         if not is_real(advert_ts) or uptime_s is None:
@@ -152,15 +157,24 @@ class Clock:
         if self.offset_s is not None and abs(offset - self.offset_s) <= MAX_SKEW_S:
             self.offset_s, self.offset_uptime = offset, uptime_s     # refreshed
             return False
-        for i, other in enumerate(self._samples):
-            if abs(offset - other) <= MAX_SKEW_S:
-                del self._samples[i:]
+        for other, who in self._samples:
+            if abs(offset - other) <= MAX_SKEW_S and (source is None or who != source):
                 self.offset_s, self.offset_uptime = offset, uptime_s
                 self._samples = []
                 return True
-        self._samples.append(offset)
+        # one sample per source: a node's newer advert replaces its older one
+        self._samples = [x for x in self._samples if source is None or x[1] != source]
+        self._samples.append((offset, source))
         del self._samples[:-8]
         return False
+
+    def set(self, epoch, uptime_s):
+        """Take the time from a trusted source (the paired phone): known at once."""
+        if not is_real(epoch) or uptime_s is None:
+            return False
+        self.offset_s, self.offset_uptime = epoch - uptime_s, uptime_s
+        self._samples = []
+        return True
 
     def now(self, wall, uptime_s):
         """The real time as an epoch, or None when it is not known (well enough)."""

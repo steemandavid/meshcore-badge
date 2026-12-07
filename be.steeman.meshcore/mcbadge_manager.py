@@ -2065,7 +2065,7 @@ class MeshCoreManager:
             ok, err = self.add_contact(adv["pubkey"], adv.get("name"))
             print("MeshCore: %s is added as a contact automatically (%d hops): %s"
                   % (adv.get("name") or adv["id"], hops, "ok" if ok else err))
-        self._learn_clock(adv.get("timestamp"))
+        self._learn_clock(adv.get("timestamp"), adv["pubkey"])
         c = self._contacts.get(adv["pubkey"])
         if c is not None:
             c["rssi"] = rssi
@@ -2973,9 +2973,25 @@ class MeshCoreManager:
         return ok
 
     # --- time, when the badge has no clock of its own ----------------------- #
-    @staticmethod
-    def _uptime_s():
-        return MeshCoreManager._now_ms() // 1000
+    _up_state = None                  # (last ticks_ms, milliseconds counted)
+
+    def _uptime_s(self):
+        """Seconds since the start, also past the wrap of ticks_ms (2^30 ms, 12.4 days): each
+        call adds the ticks since the previous one. One tuple, replaced in one assignment, so
+        threads calling this at the same time only lose a few milliseconds."""
+        now = self._now_ms()
+        st = self._up_state
+        if st is None:
+            self._up_state = (now, now)          # ticks_ms starts near 0 at boot
+            return now // 1000
+        try:
+            import time
+            d = time.ticks_diff(now, st[0])
+        except Exception:
+            d = now - st[0]
+        total = st[1] + max(0, d)
+        self._up_state = (now, total)
+        return total // 1000
 
     def now_s(self):
         """The real time as an epoch, or None when the badge does not know it (no WiFi, and no
@@ -2988,13 +3004,21 @@ class MeshCoreManager:
         in 2000 (an uptime)."""
         return mcbadge_clock.wall_s()
 
-    def _learn_clock(self, advert_ts):
+    def _learn_clock(self, advert_ts, source=None):
         try:
-            if self._clock.observe(advert_ts, self._uptime_s(), self._wall_s()):
+            if self._clock.observe(advert_ts, self._uptime_s(), self._wall_s(), source):
                 print("MeshCore: the time is now known from adverts")
                 self._notify("clock", None)
         except Exception as e:
             print("MeshCore: clock error:", repr(e))
+
+    def set_clock(self, epoch):
+        """The time from a trusted source (the paired phone app). True when taken."""
+        if self._clock.set(epoch, self._uptime_s()):
+            print("MeshCore: the time is now set by the phone")
+            self._notify("clock", None)
+            return True
+        return False
 
     def in_quiet_hours(self):
         """True between quiet_start and quiet_end (the setting; equal = off). Needs the time."""

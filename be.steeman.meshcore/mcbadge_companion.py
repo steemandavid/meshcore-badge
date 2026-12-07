@@ -417,7 +417,7 @@ class Companion:
             self._err(ERR_ILLEGAL_ARG)          # as the firmware: the clock only goes forward
             return
         try:
-            self.m._learn_clock(secs)
+            self.m.set_clock(secs)              # the phone is trusted: no second source needed
         except Exception:
             pass
         self._ok()

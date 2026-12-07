@@ -503,6 +503,24 @@ def test_dm_history_moves_out_of_the_preferences():
     print("DM history moves out of the preferences: ok")
 
 
+
+def test_uptime_survives_the_ticks_wrap():
+    m = _fresh()
+    wrap = 1 << 30
+    real_diff = time.ticks_diff
+    time.ticks_diff = lambda a, b: ((a - b + wrap // 2) % wrap) - wrap // 2
+    try:
+        ticks = [wrap - 5000]
+        m._now_ms = lambda: ticks[0]
+        m._up_state = None
+        first = m._uptime_s()
+        ticks[0] = 3000                      # 8 s later, past the wrap
+        _assert(m._uptime_s() == first + 8, (first, m._uptime_s()))
+    finally:
+        time.ticks_diff = real_diff
+    print("uptime past the ticks wrap: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

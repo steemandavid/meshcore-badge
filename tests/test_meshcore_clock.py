@@ -163,6 +163,26 @@ def test_os_time_zone():
     print("OS time zone: ok")
 
 
+
+def test_one_node_alone_does_not_set_the_time():
+    c = mc.Clock()
+    base = 1796490000
+    _assert(not c.observe(base + 100, 100, 100, "aa"))
+    _assert(not c.observe(base + 160, 160, 160, "aa"))      # the same node again: not enough
+    _assert(c.now(170, 170) is None)
+    _assert(c.observe(base + 200, 200, 200, "bb"))          # a second node agrees
+    _assert(c.now(210, 210) == base + 210)
+    print("one node alone: ok")
+
+
+def test_the_phone_sets_the_time():
+    c = mc.Clock()
+    _assert(not c.set(5000, 100), "not a real time")
+    _assert(c.set(1796490000, 100))
+    _assert(c.now(130, 130) == 1796490030)
+    print("phone sets the time: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
