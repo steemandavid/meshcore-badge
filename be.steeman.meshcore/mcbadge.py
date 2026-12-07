@@ -1581,9 +1581,12 @@ class ServerActivity(Activity):
             mcbadge_req.REQ_GET_TELEMETRY, mcbadge_req.telemetry_request_data()), grow=1)
         self.nbr_btn = button(bar, "Neighbours", self._ask_neighbours, grow=1)
         button(bar, "Trace", self._trace, grow=1)
+        bar = hrow(col)
+        self.cli_btn = button(bar, "Commands (read-only)", self._ask_cli, grow=1)
         self.result = label(col, "")
         hint(col, "This app only reads from a server, also when the password makes it "
-                  "administrator. Requests go over the air: an answer takes some seconds.")
+                  "administrator: Commands offers only commands that read. Requests go over "
+                  "the air: an answer takes some seconds.")
         self.setContentView(col)
 
     def onResume(self, screen):
@@ -1631,6 +1634,8 @@ class ServerActivity(Activity):
             lines = mcbadge_req.format_telemetry(e["telemetry"])
         elif e.get("last") == "neighbours" and e.get("neighbours"):
             lines = mcbadge_req.format_neighbours(e["neighbours"], m.name_by_prefix)
+        elif e.get("last") == "cli" and e.get("cli"):
+            lines = ["> %s" % e["cli"]["command"], e["cli"]["reply"]]
         elif e.get("last") == "raw" and e.get("raw"):
             lines = ["Answer (%d bytes): %s" % (len(e["raw"]["data"]), e["raw"]["data"].hex()[:48])]
         for b in (self.status_btn, self.owner_btn, self.telem_btn, self.nbr_btn):
@@ -1638,6 +1643,10 @@ class ServerActivity(Activity):
                 b.add_state(lv.STATE.DISABLED)
             else:
                 b.remove_state(lv.STATE.DISABLED)
+        if e.get("admin") and e.get("secret") is not None:
+            self.cli_btn.remove_state(lv.STATE.DISABLED)
+        else:
+            self.cli_btn.add_state(lv.STATE.DISABLED)
         title = e.get("name") or (m.get_node(self.pubkey) or {}).get("name") or "Server"
         self.update_ui_threadsafe_if_foreground(
             lambda: (self.title.set_text(title), self.state.set_text(state),
@@ -1688,6 +1697,17 @@ class ServerActivity(Activity):
                 self.update_ui_threadsafe_if_foreground(lambda: notice(err or "Could not log in"))
         finally:
             self._busy = False
+
+    def _ask_cli(self):
+        menu("Read-only commands", [(lbl, lambda c=cmd: self._cli(c))
+                                     for lbl, cmd in mcbadge_req.CLI_READ_COMMANDS])
+
+    def _cli(self, command):
+        ok, err = MeshCoreManager.get_instance().server_cli(self.pubkey, command)
+        if not ok:
+            notice(err or "Could not send")
+            return
+        self.result.set_text("> %s\nwaiting for the answer..." % command)
 
     def _trace(self):
         ok, err, tag = MeshCoreManager.get_instance().trace_server(self.pubkey)

@@ -1707,7 +1707,8 @@ class MeshCoreManager:
             self._handle_advert(pkt, rssi, snr, meta)
         elif pkt.payload_type == PAYLOAD_TYPE_GRP_TXT and self._handle_group_text(pkt, rssi, meta):
             pass
-        elif pkt.payload_type == PAYLOAD_TYPE_TXT_MSG and self._handle_dm(pkt, rssi, meta):
+        elif pkt.payload_type == PAYLOAD_TYPE_TXT_MSG and (self._handle_server_text(pkt)
+                                                           or self._handle_dm(pkt, rssi, meta)):
             pass
         elif pkt.payload_type == PAYLOAD_TYPE_PATH and self._handle_path(pkt):
             pass
@@ -3197,6 +3198,53 @@ class MeshCoreManager:
                                            ts, req_type, data)
         self._send_server_packet(e, PAYLOAD_TYPE_REQ, payload)
         return (True, None)
+
+    def server_cli(self, pubkey_hex, command):
+        """Send one read-only CLI command (mcbadge_req.CLI_READ_COMMANDS) to a server we are
+        admin of. Anything else is refused here and again in the encoder. Returns (ok, err)."""
+        if command not in [c for _, c in mcbadge_req.CLI_READ_COMMANDS]:
+            return (False, "not a read-only command")
+        e = self._managed.get(pubkey_hex)
+        pub, _ = self.get_identity()
+        if e is None or e.get("secret") is None or pub is None:
+            return (False, "log in first")
+        if not e.get("admin"):
+            return (False, "commands need the admin password")
+        problem = self._tx_ready()
+        if problem:
+            return (False, problem)
+        ts = self._next_ts(e)
+        payload = mcbadge_req.encode_cli(e["secret"], pub, int(pubkey_hex[:2], 16), ts, command)
+        # Only the latest command is waited for: the reply carries the server's own clock and
+        # nothing else ties it to a command, and an answer that got lost must not shift the
+        # labels of the ones after it (it did, when they were queued). One at a time, then.
+        e["cli_pending"] = command
+        self._send_server_packet(e, PAYLOAD_TYPE_TXT_MSG, payload)
+        print("MeshCore: command '%s' sent to %s" % (command, e.get("name") or pubkey_hex[:2]))
+        return (True, None)
+
+    def _handle_server_text(self, pkt):
+        """A TXT_MSG from a server we logged in to, of the CLI type: the answer to a command.
+        Tried before the DMs: a repeater can be a contact too, and its answer then decoded as
+        a chat message from it. Other text types are left to the DM code."""
+        self_hash = self.node_id()
+        if self_hash is None or len(pkt.payload) < 2:
+            return False
+        got = mcbadge_req.decode_envelope(pkt.payload, self_hash, self._server_candidates())
+        if not got:
+            return False
+        pub_hex = got[0].hex()
+        d = mcbadge_req.parse_cli_reply(got[1])
+        e = self._managed.get(pub_hex)
+        if d is None or e is None or d[1] != mcbadge_req.TXT_TYPE_CLI_DATA:
+            return False
+        cmd = e.get("cli_pending") or "?"
+        e["cli_pending"] = None
+        e["cli"] = {"command": cmd, "reply": d[2]}
+        e["last"] = "cli"
+        print("MeshCore: %s answered '%s': %s" % (e.get("name") or pub_hex[:2], cmd, d[2]))
+        self._notify("server", (pub_hex, "cli"))
+        return True
 
     def _handle_response(self, pkt):
         """A RESPONSE packet addressed to us, from a server we logged in to."""

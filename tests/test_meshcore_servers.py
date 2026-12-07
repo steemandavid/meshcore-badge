@@ -18,7 +18,7 @@ import mcbadge_req as rq
 from mcbadge_manager import MeshCoreManager as M
 from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len, ROUTE_TYPE_FLOOD,
                             PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_RESPONSE,
-                            PAYLOAD_TYPE_PATH)
+                            PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_TXT_MSG)
 
 
 def _assert(c, m=""):
@@ -224,6 +224,55 @@ def test_route_names():
     _assert(m.route_names(msg) == ["%02x" % ME_PUB[0], "de"], m.route_names(msg))
     _assert(m.route_names({}) == [] and m.route_names({"route": ""}) == [])
     print("route names: ok")
+
+
+def test_cli_read_only():
+    m = _fresh()
+    _assert(m.server_cli(SRV, "ver") == (False, "log in first"))
+    e = m._server_entry(SRV)
+    e["secret"] = SECRET
+    _assert(m.server_cli(SRV, "ver") == (False, "commands need the admin password"))
+    e["admin"] = True
+    # never anything outside the list: not even a command that starts like one
+    for bad in ("reboot", "set name x", "verx", "ver ", "get radio x", "clock sync", "region", "", "get advert.interval"):
+        _assert(m.server_cli(SRV, bad) == (False, "not a read-only command"), bad)
+        try:
+            rq.encode_cli(SECRET, ME_PUB, SRV_PUB[0], 1, bad)
+            raise AssertionError("encoder accepted %r" % bad)
+        except ValueError:
+            pass
+    m._tx_queue = []
+    _assert(m.server_cli(SRV, "get radio") == (True, None))
+    payload = _queued(m, PAYLOAD_TYPE_TXT_MSG)
+    _assert(payload[0] == SRV_PUB[0] and payload[1] == ME_PUB[0])
+    pt = dm.mac_then_decrypt(SECRET, payload[2:4], payload[4:])
+    _assert(pt is not None and pt[4] == rq.TXT_TYPE_CLI_DATA << 2, pt)
+    _assert(pt[5:].rstrip(b"\x00") == b"get radio", pt)
+    # the repeater's reply: a TXT_MSG with its own timestamp, type CLI_DATA
+    reply = struct.pack("<IB", 1796700000, rq.TXT_TYPE_CLI_DATA << 2) + b"> 869.618,62.5,8,8"
+    raw = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
+                         bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
+    m._ingest(raw, rssi=-60, snr=10.0)
+    _assert(e.get("cli") == {"command": "get radio", "reply": "> 869.618,62.5,8,8"}, e.get("cli"))
+    _assert(e["last"] == "cli")
+    # an answer that never comes must not shift the label of the next one
+    m._tx_queue = []
+    _assert(m.server_cli(SRV, "board")[0] and m.server_cli(SRV, "clock")[0])
+    reply = struct.pack("<IB", 1796700009, rq.TXT_TYPE_CLI_DATA << 2) + b"11:10 - 7/12/2026 UTC"
+    raw = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
+                         bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
+    m._ingest(raw, rssi=-60, snr=10.0)
+    _assert(e["cli"]["command"] == "clock", e["cli"])
+    # the repeater is a contact as well: its answer is still an answer, not a chat message
+    _assert(m.add_contact(SRV, "REP", 2)[0])
+    _assert(m.server_cli(SRV, "board")[0])
+    reply = struct.pack("<IB", 1796700019, rq.TXT_TYPE_CLI_DATA << 2) + b"Seeed SenseCap Solar"
+    raw = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
+                         bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
+    m._ingest(raw, rssi=-60, snr=10.0)
+    _assert(e["cli"] == {"command": "board", "reply": "Seeed SenseCap Solar"}, e["cli"])
+    _assert(not m._dm_messages.get(SRV), "the answer must not become a chat message")
+    print("read-only CLI: ok")
 
 
 if __name__ == "__main__":

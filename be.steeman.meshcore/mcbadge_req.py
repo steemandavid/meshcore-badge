@@ -64,6 +64,48 @@ def encode_req(secret, sender_pubkey, dst_hash, timestamp, req_type, data=b""):
     return bytes([dst_hash & 0xFF, sender_pubkey[0]]) + encrypt_then_mac(secret, core)
 
 
+# --- CLI commands, read-only (F-RP-5) ----------------------------------------- #
+# A CLI command is a TXT_MSG to a server that knows us as admin: [ts 4][txt type << 2][text].
+# The firmware (CommonCLI::handleCommand) matches commands by their FIRST letters, so
+# "rebootx" reboots. This app therefore never sends typed text: only these exact strings,
+# each checked in the firmware to read and change nothing (the board hooks that run first
+# only know "get/set radio.fem..." and "fan"). "clock" is safe: "clock sync" is matched
+# before it. Left out on purpose: set, reboot, password, time, clock sync, region,
+# advert, log, clear stats, start ota, neighbor.remove, sensor set, gps, powersaving.
+# "get advert.interval" is read-only too, but BE-DDR-ON4BDS (v1.18.0) never answered it (3 of 3,
+# while it stayed up): left out rather than a button that waits forever.
+TXT_TYPE_CLI_DATA = 1
+CLI_READ_COMMANDS = (
+    ("Version", "ver"),
+    ("Board", "board"),
+    ("Clock", "clock"),
+    ("Power", "power"),
+    ("Radio", "get radio"),
+    ("Name", "get name"),
+    ("Repeat", "get repeat"),
+    ("Owner", "get owner.info"),
+    ("Flood max", "get flood.max"),
+    ("Neighbors", "neighbors"),
+)
+_CLI_ALLOWED = tuple(c for _, c in CLI_READ_COMMANDS)
+
+
+def encode_cli(secret, sender_pubkey, dst_hash, timestamp, command):
+    """The payload of a read-only CLI command. Raises ValueError for any other text."""
+    if command not in _CLI_ALLOWED:
+        raise ValueError("not a read-only command: %r" % (command,))
+    core = struct.pack("<IB", timestamp & 0xFFFFFFFF, TXT_TYPE_CLI_DATA << 2) + command.encode()
+    return bytes([dst_hash & 0xFF, sender_pubkey[0]]) + encrypt_then_mac(secret, core)
+
+
+def parse_cli_reply(pt):
+    """A server's TXT_MSG: (timestamp, txt type, text) or None."""
+    if len(pt) < 5:
+        return None
+    ts, flags = struct.unpack_from("<IB", pt, 0)
+    return (ts, flags >> 2, _zstrip(pt, 5).decode("utf-8", "replace"))
+
+
 def decode_envelope(payload, self_hash, candidates):
     """Decode a RESPONSE (or any [dst][src][MAC][ciphertext] payload) addressed to us.
 

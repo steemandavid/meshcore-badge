@@ -43,7 +43,9 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   SD card (FAT32; the card must not be exFAT).
 - **Repeaters and room servers** — log in with a password (kept sealed on the badge), read a
   repeater's status, telemetry (battery, temperature, GPS, other sensors), its neighbours and its
-  owner information, and trace it (the SNR both ways). This app only reads from a server, also when the
+  owner information, and trace it (the SNR both ways). As admin, a menu of read-only commands
+  (version, board, clock, power, radio, name, repeat, owner, flood max, neighbours): never typed
+  text, because the firmware matches commands by their first letters. This app only reads from a server, also when the
   password makes it administrator.
 - **Radio presets** — the presets published by the MeshCore project (EU/UK (Narrow) by default),
   or your own frequency, bandwidth, spreading factor, coding rate and power. Changed live.
