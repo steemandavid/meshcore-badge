@@ -1957,19 +1957,26 @@ class ServerActivity(Activity):
             lines = ["> %s" % e["cli"]["command"], e["cli"]["reply"]]
         elif e.get("last") == "raw" and e.get("raw"):
             lines = ["Answer (%d bytes): %s" % (len(e["raw"]["data"]), e["raw"]["data"].hex()[:48])]
-        for b in (self.status_btn, self.owner_btn, self.telem_btn, self.nbr_btn):
-            if e.get("secret") is None:
-                b.add_state(lv.STATE.DISABLED)
-            else:
-                b.remove_state(lv.STATE.DISABLED)
-        if e.get("admin") and e.get("secret") is not None:
-            self.cli_btn.remove_state(lv.STATE.DISABLED)
-        else:
-            self.cli_btn.add_state(lv.STATE.DISABLED)
+        logged_in = e.get("secret") is not None
+        cli_ok = bool(e.get("admin")) and logged_in
         title = e.get("name") or (m.get_node(self.pubkey) or {}).get("name") or "Server"
-        self.update_ui_threadsafe_if_foreground(
-            lambda: (self.title.set_text(title), self.state.set_text(state),
-                     self.result.set_text("\n".join(lines))))
+        text = "\n".join(lines)
+
+        def apply():
+            # all widget work here, on the UI thread: _refresh also runs on the worker
+            for b in (self.status_btn, self.owner_btn, self.telem_btn, self.nbr_btn):
+                if logged_in:
+                    b.remove_state(lv.STATE.DISABLED)
+                else:
+                    b.add_state(lv.STATE.DISABLED)
+            if cli_ok:
+                self.cli_btn.remove_state(lv.STATE.DISABLED)
+            else:
+                self.cli_btn.add_state(lv.STATE.DISABLED)
+            self.title.set_text(title)
+            self.state.set_text(state)
+            self.result.set_text(text)
+        self.update_ui_threadsafe_if_foreground(apply)
 
     def _on_event(self, event, data):
         if event == "server" and data and data[0] == self.pubkey:

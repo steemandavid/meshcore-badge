@@ -159,6 +159,7 @@ RETRY_AFTER_MS = 15000      # no ack (DM) / no repeater echo (channel) within th
 DM_MAX_SENDS = 4            # attempts 0..3 -- MeshCore keeps the attempt in 2 bits
 DM_MIN_SENDS = 1            # so "attempts" can be set from 1 to DM_MAX_SENDS
 CH_MAX_SENDS = 3
+TX_SILENT_HOLDS = 5         # how often a packet waits for a silent chip before it is dropped
 MAX_TEXT_LEN = 150          # characters per message, the same limit as the official app
 
 
@@ -267,6 +268,8 @@ class MeshCoreManager:
         self._sim_started = False
         self._rx_queue = []                      # (raw, rssi, snr) awaiting processing
         self._tx_queue = []                      # (raw packet, earliest ticks_ms) awaiting transmit
+        self._tx_silent = False                  # the last _transmit found the chip silent
+        self._tx_holds = 0                       # times the head packet waited for a silent chip
         self._worker_running = False
         self._last_rx_check_ms = 0               # RX watchdog: last chip-mode check
         self._last_reinit_ms = 0                 # RX watchdog: last full re-init (rate limit)
@@ -730,8 +733,24 @@ class MeshCoreManager:
         except Exception as e:
             print("MeshCore: save identity error:", repr(e))
         self._name_from_identity(pub)
+        self._identity_changed()
         self._notify("identity", pub)
         return pub
+
+    def _identity_changed(self):
+        """Forget everything derived from the old private key: the shared secrets cached on
+        contacts and nodes, logins to servers, and sends still waiting for an ack. Without this
+        an imported identity kept encrypting with the old secrets until a reboot."""
+        for table in (self._contacts, self._nodes):
+            for node in list(table.values()):
+                if "secret" in node:
+                    node["secret"] = None
+        self._managed = {}
+        for rec in list(self._retries):
+            if rec.get("kind") == "dm":
+                self._give_up(rec)
+        self._pending_acks = {}
+        self._spawn_secret_precompute()
 
     def _name_from_identity(self, pub):
         """Give an unnamed node a name derived from its brand-new key (badge_d5e4)."""
@@ -1164,7 +1183,9 @@ class MeshCoreManager:
             exp = getattr(mpos, "io_expander", None)
             if exp is None:
                 return False    # no expander (other board / simulation): nothing to reset
-            task_handler = getattr(getattr(mpos, "ui", None), "task_handler", None)
+            # a caller that paused the display (_quiet_display) keeps it paused until it is done
+            task_handler = None if self._display_paused else getattr(
+                getattr(mpos, "ui", None), "task_handler", None)
             if task_handler is not None:
                 task_handler.disable()
             time.sleep_ms(200)
@@ -1227,37 +1248,40 @@ class MeshCoreManager:
         # second reset. Only a bring-up that still fails after that resets again, and
         # _attempt_reinit's backoff keeps those far apart.
         paused = self._quiet_display()
-        self._reset_lora_via_ch32()
-        for attempt in (1, 2):
-            if fri3d:
-                self._rf_sw = Pin(46, Pin.OUT)
-                self._rf_sw.value(1); print("RF_SW set to HIGH")
-            # adapt(): the board decides which driver class radioChip is, and the upstream
-            # one (MicroPythonOS#229) renames every method. Returns it untouched on the
-            # driver 0.17.x ships, so this costs nothing today.
-            self._radio = mcbadge_radio.adapt(LoRaManager.radioChip)
-            state = self._radio.begin(**self._radio_kwargs())
-            print("MeshCoreManager: begin state=%s (attempt %d)" % (state, attempt))
-            if state == 0:
-                break
-            time.sleep_ms(200)  # bad begin -> settle and retry once
-        # Configure RX regardless of the reported begin state (best effort).
+        # One try for the whole bring-up: begin() throws on a wedged chip, and a pause left
+        # on would switch off the refresh pause around every later radio transaction.
         try:
-            # Non-blocking RX, but NO DIO1 interrupt handler (callback=None -> the driver
-            # arms continuous receive and calls clearDio1Action). We poll DIO1/IRQ from the
-            # worker thread instead (_poll_radio_rx): the soft pin IRQ ran in the main VM
-            # thread and got starved by another app's LVGL/LCD-DMA when backgrounded, which
-            # dropped packets. The worker thread runs regardless of the foreground app.
-            self._radio.setBlockingCallback(False, None)
-            if fri3d:
-                self._radio.setDio2AsRfSwitch(False)
-                self._rf_sw.value(1); print("RF_SW set to HIGH")
-            self._radio_ready = True
-            print("MeshCoreManager: passive receive started, worker-polled (begin state=%s)" % state)
-            return True
-        except Exception as e:
-            print("MeshCoreManager: RX setup failed:", repr(e))
-            return False
+            self._reset_lora_via_ch32()
+            for attempt in (1, 2):
+                if fri3d:
+                    self._rf_sw = Pin(46, Pin.OUT)
+                    self._rf_sw.value(1); print("RF_SW set to HIGH")
+                # adapt(): the board decides which driver class radioChip is, and the upstream
+                # one (MicroPythonOS#229) renames every method. Returns it untouched on the
+                # driver 0.17.x ships, so this costs nothing today.
+                self._radio = mcbadge_radio.adapt(LoRaManager.radioChip)
+                state = self._radio.begin(**self._radio_kwargs())
+                print("MeshCoreManager: begin state=%s (attempt %d)" % (state, attempt))
+                if state == 0:
+                    break
+                time.sleep_ms(200)  # bad begin -> settle and retry once
+            # Configure RX regardless of the reported begin state (best effort).
+            try:
+                # Non-blocking RX, but NO DIO1 interrupt handler (callback=None -> the driver
+                # arms continuous receive and calls clearDio1Action). We poll DIO1/IRQ from the
+                # worker thread instead (_poll_radio_rx): the soft pin IRQ ran in the main VM
+                # thread and got starved by another app's LVGL/LCD-DMA when backgrounded, which
+                # dropped packets. The worker thread runs regardless of the foreground app.
+                self._radio.setBlockingCallback(False, None)
+                if fri3d:
+                    self._radio.setDio2AsRfSwitch(False)
+                    self._rf_sw.value(1); print("RF_SW set to HIGH")
+                self._radio_ready = True
+                print("MeshCoreManager: passive receive started, worker-polled (begin state=%s)" % state)
+                return True
+            except Exception as e:
+                print("MeshCoreManager: RX setup failed:", repr(e))
+                return False
         finally:
             self._unquiet_display(paused)
 
@@ -1305,7 +1329,14 @@ class MeshCoreManager:
         self._radio_ready = False
         # Nothing that was waiting goes out later: a message queued now and sent an hour
         # later, when the service comes back on, is a surprise for both ends of it.
-        self._tx_queue = []
+        del self._tx_queue[:]          # in place: the worker may be holding the same list
+        # Messages still waiting for an ack or an echo are not retried later: show them failed
+        # instead of "sending" forever.
+        for rec in list(self._retries):
+            try:
+                self._give_up(rec)
+            except Exception as e:
+                print("MeshCoreManager: stop, give up:", repr(e))
         self._retries = []
         if not simulation_mode and self._radio is not None:
             # hold the radio lock so we never sleep the chip while the worker is mid-SPI
@@ -1666,67 +1697,97 @@ class MeshCoreManager:
 
     def _process_loop(self):
         import time
-        while self._running:
-            # 1) Service the radio first (fast: DIO1 gate + recv into the queue).
-            did_rx = False
-            if not simulation_mode:
+        # Nothing may end this thread by surprise: _worker_running stays True while it runs,
+        # and start() only makes a new worker when it is False.
+        try:
+            while self._running:
                 try:
-                    did_rx = self._poll_radio_rx()
+                    # 1) Service the radio first (fast: DIO1 gate + recv into the queue).
+                    did_rx = False
+                    if not simulation_mode:
+                        try:
+                            did_rx = self._poll_radio_rx()
+                        except Exception as e:
+                            print("MeshCoreManager: rx poll error:", repr(e))
+                    # 2) Process at most one queued packet (AES decode / UI notify -- CPU work that
+                    #    must NOT sit between recv and the next poll for long).
+                    did_proc = False
+                    if self._rx_queue:
+                        try:
+                            raw, rssi, snr = self._rx_queue.pop(0)
+                            self._ingest(raw, rssi=rssi, snr=snr)
+                            did_proc = True
+                        except Exception as e:
+                            print("MeshCoreManager: process exception:", repr(e))
+                    # 3) Transmit one queued outgoing packet -- but only in a gap: not right after an
+                    #    RX and only when no packet is mid-reception (DIO1 low). The worker is the SOLE
+                    #    owner of the radio, so all TX happens here (never from a UI thread).
+                    did_tx = False
+                    if (self._tx_queue and (simulation_mode or self._radio_ready)
+                            and not did_rx and not self._rx_pending()):
+                        raw, due = self._tx_queue[0]
+                        if simulation_mode or self._ms_since(due) >= 0:
+                            self._tx_silent = False
+                            try:
+                                self._transmit(raw)
+                            except Exception as e:
+                                print("MeshCoreManager: tx drain error:", repr(e))
+                            q = self._tx_queue           # stop() may have emptied it meanwhile
+                            if q and q[0][0] is raw:
+                                if self._tx_silent and self._tx_holds < TX_SILENT_HOLDS:
+                                    # The chip did not answer: the packet stays first in line and
+                                    # waits a second, so the watchdog gets to reset the chip first.
+                                    self._tx_holds += 1
+                                    q[0] = (raw, self._now_ms() + 1000)
+                                else:
+                                    if self._tx_silent:
+                                        print("MeshCoreManager: chip still silent, packet dropped")
+                                    self._tx_holds = 0
+                                    q.pop(0)
+                            did_tx = True
+                    # 4) The RX watchdog, every iteration (it limits itself to once per 2 s). It used
+                    # to run only when there was nothing to do, so a queue that kept the loop busy kept
+                    # a wedged radio wedged.
+                    self._rx_watchdog()
+                    # 5) The phone app link: commands in, answers and pushes out. Then one job that
+                    #    found no thread of its own (_spawn).
+                    did_app = self._companion_tick()
+                    if self._jobs:
+                        self._run_job()
+                        did_app = True
+                    # 6) Idle: retries, flushing the histories, adverts, retention.
+                    if not did_rx and not did_proc and not did_tx and not did_app:
+                        if self._retries:
+                            try:
+                                self._retry_tick()
+                            except Exception as e:
+                                print("MeshCoreManager: retry error:", repr(e))
+                        if self._dirty_history:
+                            self._flush_dirty_history()
+                        self._flush_channels()
+                        self._maybe_auto_advert()
+                        self._maybe_apply_retention()
+                        time.sleep(0.02)   # portable (MicroPython + CPython)
+                    else:
+                        time.sleep_ms(2)   # never spin: the badge has other threads to run
                 except Exception as e:
-                    print("MeshCoreManager: rx poll error:", repr(e))
-            # 2) Process at most one queued packet (AES decode / UI notify -- CPU work that
-            #    must NOT sit between recv and the next poll for long).
-            did_proc = False
-            if self._rx_queue:
-                try:
-                    raw, rssi, snr = self._rx_queue.pop(0)
-                    self._ingest(raw, rssi=rssi, snr=snr)
-                    did_proc = True
-                except Exception as e:
-                    print("MeshCoreManager: process exception:", repr(e))
-            # 3) Transmit one queued outgoing packet -- but only in a gap: not right after an
-            #    RX and only when no packet is mid-reception (DIO1 low). The worker is the SOLE
-            #    owner of the radio, so all TX happens here (never from a UI thread).
-            did_tx = False
-            if (self._tx_queue and (simulation_mode or self._radio_ready)
-                    and not did_rx and not self._rx_pending()):
-                raw, due = self._tx_queue[0]
-                if simulation_mode or self._ms_since(due) >= 0:
-                    self._tx_queue.pop(0)
-                    try:
-                        self._transmit(raw)
-                    except Exception as e:
-                        print("MeshCoreManager: tx drain error:", repr(e))
-                    did_tx = True
-            # 4) The RX watchdog, every iteration (it limits itself to once per 2 s). It used
-            # to run only when there was nothing to do, so a queue that kept the loop busy kept
-            # a wedged radio wedged.
-            self._rx_watchdog()
-            # 5) The phone app link: commands in, answers and pushes out. Then one job that
-            #    found no thread of its own (_spawn).
-            did_app = self._companion_tick()
-            if self._jobs:
-                self._run_job()
-                did_app = True
-            # 6) Idle: retries, flushing the histories, adverts, retention.
-            if not did_rx and not did_proc and not did_tx and not did_app:
-                if self._retries:
-                    try:
-                        self._retry_tick()
-                    except Exception as e:
-                        print("MeshCoreManager: retry error:", repr(e))
-                if self._dirty_history:
-                    self._flush_dirty_history()
+                    print("MeshCoreManager: worker error:", repr(e))
+                    time.sleep_ms(100)
+        finally:
+            try:
+                self._stop_companion()
+            except Exception as e:
+                print("MeshCoreManager: phone link stop:", repr(e))
+            self._worker_running = False
+            try:
+                self._flush_dirty_history()   # persist anything pending as the worker exits
                 self._flush_channels()
-                self._maybe_auto_advert()
-                self._maybe_apply_retention()
-                time.sleep(0.02)   # portable (MicroPython + CPython)
-            else:
-                time.sleep_ms(2)   # never spin: the badge has other threads to run
-        self._stop_companion()
-        self._worker_running = False
-        self._flush_dirty_history()   # persist anything pending as the worker exits
-        self._flush_channels()
+            except Exception as e:
+                print("MeshCoreManager: final flush:", repr(e))
+            if self._running:
+                # start() came while this worker was on its way out and saw it still running:
+                # it made no new one, so this one hands over.
+                self._ensure_worker()
 
     # --- the MeshCore phone app over Bluetooth (F-CP-1) ---------------------- #
     def companion_pin(self):
@@ -2822,6 +2883,7 @@ class MeshCoreManager:
                 self._unquiet_display(paused)
         if silent:
             self._silent_tx += 1
+            self._tx_silent = True
             print("MeshCoreManager: chip silent, packet left queued (%d)" % len(self._tx_queue))
             # Tell the watchdog now rather than on its next round, without waiting out a
             # back-off grown by earlier failures: a queued packet is waiting for this radio.
@@ -3424,6 +3486,7 @@ class MeshCoreManager:
                 ed.put_string("nickname", data["name"])
             ed.commit()
             print("MeshCore: identity imported, node id 0x%02x" % pub[0])
+            self._identity_changed()
             self._notify("identity", pub)
             return (True, "node %02x, %s" % (pub[0], data.get("name") or ""))
         except Exception as e:

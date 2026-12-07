@@ -419,6 +419,60 @@ def test_latched_rx_timeout_flag_starts_listening_again():
     print("latched RX timeout flag: ok")
 
 
+
+def test_silent_chip_keeps_the_packet():
+    m = _fresh()
+    m._tx_queue = [(b"pkt", 0)]
+
+    def silent_tx(raw):
+        m._tx_silent = True
+        m._running = False                 # one round of the worker loop
+    m._transmit = silent_tx
+    m._running = m._worker_running = True
+    m._process_loop()
+    _assert(m._tx_queue and m._tx_queue[0][0] == b"pkt" and m._tx_holds == 1, m._tx_queue)
+    _assert(m._worker_running is False)
+    m._tx_holds = mm.TX_SILENT_HOLDS       # waited long enough: dropped
+    m._running = True
+    m._process_loop()
+    _assert(m._tx_queue == [] and m._tx_holds == 0, m._tx_queue)
+    print("silent chip keeps the packet: ok")
+
+
+def test_worker_survives_an_error():
+    m = _fresh()
+    calls = []
+
+    def boom():
+        calls.append(1)
+        if len(calls) == 1:
+            raise IndexError("list index out of range")
+        m._running = False
+        return False
+    m._rx_pending = boom
+    m._tx_queue = [(b"pkt", 0)]
+    m._transmit = lambda raw: True
+    m._running = m._worker_running = True
+    m._process_loop()
+    _assert(len(calls) == 2, "the loop went on after the error")
+    _assert(m._worker_running is False, "a later start() can make a new worker")
+    print("worker survives an error: ok")
+
+
+def test_identity_change_forgets_secrets():
+    m = _fresh()
+    m._contacts = {"ab" * 32: {"pubkey": "ab" * 32, "name": "a", "secret": b"s" * 32}}
+    m._nodes = {"cd" * 32: {"pubkey": "cd" * 32, "secret": b"t" * 32}}
+    m._managed = {"ef" * 32: {"secret": b"u" * 32}}
+    msg = {"text": "hi", "failed": False}
+    m._retries = [{"kind": "dm", "pubkey": "ab" * 32, "msg": msg}]
+    m._save_history = lambda pub: None
+    m._identity_changed()
+    _assert(m._contacts["ab" * 32]["secret"] is None and m._nodes["cd" * 32]["secret"] is None)
+    _assert(m._managed == {} and m._retries == [] and msg["failed"] is True)
+    print("identity change forgets secrets: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
