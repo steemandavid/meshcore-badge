@@ -42,10 +42,43 @@ def wall_s():
     return int(time.time()) + epoch_offset()
 
 
+_tz_cache = (None, 0, 0, 0)     # (POSIX TZ, offset_s, valid_from, valid_until), platform seconds
+
+
+def _os_tz_offset(t):
+    """The UTC offset of the OS's time zone setting (Settings, Timezone) at platform time t,
+    or None off the badge. MicroPython's own time.localtime() ignores that setting: only
+    mpos.time.localtime() (the status bar clock) applies it, and only for "now". The offset
+    is cached for the interval it is valid (until the next DST change): computing it
+    allocates some 3 KB."""
+    global _tz_cache
+    try:
+        from mpos import TimeZone
+        import localPTZtime
+    except ImportError:
+        return None
+    try:
+        if not TimeZone.timezone_preference:
+            TimeZone.refresh_timezone_preference()
+        ptz = TimeZone.timezone_to_posix_time_zone(TimeZone.timezone_preference)
+        cptz, offset, valid_from, valid_until = _tz_cache
+        if cptz != ptz or not (valid_from <= t < valid_until):
+            offset, _isdst, valid_from, valid_until = localPTZtime.tzoffset(t, ptz)
+            _tz_cache = (ptz, offset, valid_from, valid_until)
+        return offset
+    except Exception:
+        return None
+
+
 def local(epoch):
-    """time.localtime() of a Unix timestamp, on any platform."""
+    """The local time tuple of a Unix timestamp, in the badge's time zone (the OS setting),
+    on any platform."""
     import time
-    return time.localtime(int(epoch) - epoch_offset())
+    t = int(epoch) - epoch_offset()
+    offset = _os_tz_offset(t)
+    if offset is None:
+        return time.localtime(t)
+    return time.gmtime(t + offset)
 
 
 def is_real(epoch):
@@ -57,7 +90,7 @@ def is_real(epoch):
 
 
 def format_time(epoch, with_seconds=False):
-    """"05:04" or "" when the time is not real. Uses the OS's localtime (its time zone)."""
+    """"05:04" or "" when the time is not real. In the OS's time zone."""
     if not is_real(epoch):
         return ""
     t = local(epoch)

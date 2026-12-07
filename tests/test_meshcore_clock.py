@@ -112,6 +112,57 @@ def test_micropython_counts_from_2000():
     print("MicroPython's epoch of 2000: ok")
 
 
+def test_os_time_zone():
+    """time.localtime() on the badge is UTC whatever the OS setting; local() applies it."""
+    import sys
+    import types
+    calls = []
+
+    class TZ:
+        timezone_preference = "Europe/Brussels"
+
+        @staticmethod
+        def refresh_timezone_preference():
+            pass
+
+        @staticmethod
+        def timezone_to_posix_time_zone(name):
+            return "CET-1CEST,M3.5.0,M10.5.0/3"
+
+    summer_start = 1806195600          # 2027-03-28 01:00 UTC
+
+    def tzoffset(t, ptz):
+        calls.append(t)
+        if t < summer_start:
+            return (3600, 0, 0, summer_start)
+        return (7200, 1, summer_start, summer_start + 10 ** 7)
+
+    mpos = types.ModuleType("mpos")
+    mpos.TimeZone = TZ
+    ptz = types.ModuleType("localPTZtime")
+    ptz.tzoffset = tzoffset
+    saved = {k: sys.modules.get(k) for k in ("mpos", "localPTZtime")}
+    sys.modules.update({"mpos": mpos, "localPTZtime": ptz})
+    try:
+        mc._tz_cache = (None, 0, 0, 0)
+        winter = 1796627312                # 2026-12-07 07:08:32 UTC
+        _assert(mc.local(winter)[:6] == (2026, 12, 7, 8, 8, 32), mc.local(winter))
+        _assert(mc.format_time(winter) == "08:08")
+        _assert(mc.local(winter + 60)[4] == 9 and len(calls) == 1, "the offset is cached")
+        _assert(mc.local(summer_start)[:5] == (2027, 3, 28, 3, 0), mc.local(summer_start))
+        _assert(len(calls) == 2, "a DST change asks again")
+        # a late evening in UTC is the next day locally
+        _assert(mc.day_number(1796686200) == 20261208)      # 2026-12-07 23:30 UTC
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+        mc._tz_cache = (None, 0, 0, 0)
+    print("OS time zone: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
