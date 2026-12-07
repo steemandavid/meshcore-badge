@@ -216,6 +216,40 @@ def test_export_import():
     print("export and import: ok")
 
 
+def test_new_node_notification():
+    import sys
+    import types
+    posted = []
+    fake = types.ModuleType("mpos")
+    fake.Notification = lambda **kw: kw
+    fake.NotificationManager = types.SimpleNamespace(notify=lambda n: posted.append(n))
+    fake.get_foreground_app = lambda: "some.other.app"
+    saved = sys.modules.get("mpos")
+    sys.modules["mpos"] = fake
+    try:
+        m = _fresh(unset_clock=False)
+        _advert(m, 0x31, 1, "first", REAL)
+        _assert(posted == [], "off by default")
+        _assert(m.set_setting("notify_new_node", True)[0])
+        _advert(m, 0x32, 1, "second", REAL, hops=2)
+        _assert(len(posted) == 1 and posted[0]["title"] == "New node: second", posted)
+        _assert(posted[0]["text"] == "2 hops away" and posted[0]["notification_id"] == "meshcore-newnode")
+        _advert(m, 0x32, 1, "second", REAL + 60, hops=2)          # heard again: not new
+        _advert(m, 0x33, 2, "a repeater", REAL)                    # not a chat node
+        _assert(len(posted) == 1)
+        _advert(m, 0x34, 1, "third", REAL)
+        _assert(posted[-1]["text"] == "direct, and 1 more since the start", posted[-1])
+        fake.get_foreground_app = lambda: mm.MESHCORE_APP
+        _advert(m, 0x35, 1, "fourth", REAL)
+        _assert(len(posted) == 2, "not while the app is in front")
+    finally:
+        if saved is None:
+            del sys.modules["mpos"]
+        else:
+            sys.modules["mpos"] = saved
+    print("new node notification: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

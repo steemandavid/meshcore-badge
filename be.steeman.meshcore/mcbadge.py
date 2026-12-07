@@ -1414,6 +1414,11 @@ def notify_items():
          "help": "new message",
          "note": "Light the badge's LEDs for a few seconds when a message arrives while the "
                  "app is not in front: green for a DM, blue for a channel."},
+        {"title": "New chat nodes", "name": "notify_new_node", "ui": "radiobuttons",
+         "options": [("Notify", True), ("Quiet", False)],
+         "help": "heard for the first time",
+         "note": "A notification when a chat node is heard for the first time since the badge "
+                 "started (not a contact yet). One notification, replaced by the next one."},
         {"title": "Advertise automatically", "name": "auto_advert_h", "ui": "dropdown",
          "options": [("Off", 0), ("Every 3 hours", 3), ("Every 6 hours", 6),
                      ("Every 12 hours", 12), ("Once a day", 24)],

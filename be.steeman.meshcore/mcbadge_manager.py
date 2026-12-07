@@ -1795,6 +1795,8 @@ class MeshCoreManager:
         node["seq"] = self._seq
         node["heard_ms"] = self._now_ms()
         self._nodes[adv["pubkey"]] = node
+        if new_node and adv["type"] == ADV_TYPE_CHAT and adv["pubkey"] not in self._contacts:
+            self._post_new_node_notification(name, hops)
         # cap learned companions (RAM): evict the least-recently-heard non-contact
         if new_node and len(self._nodes) > MAX_NODES:
             self._evict_oldest_node()
@@ -2481,6 +2483,31 @@ class MeshCoreManager:
             ed.commit()
         except Exception as e:
             print("MeshCore: delete history error:", repr(e))
+
+    def _post_new_node_notification(self, name, hops):
+        """F-NT-3, off by default: a chat node heard for the first time since the start. One
+        notification that each new node replaces, so a busy camp mesh cannot flood the list."""
+        if not self.get_setting("notify_new_node"):
+            return
+        self._new_nodes_seen = getattr(self, "_new_nodes_seen", 0) + 1
+        try:
+            from mpos import Notification, NotificationManager, get_foreground_app
+        except Exception:
+            return
+        try:
+            if get_foreground_app() == MESHCORE_APP or self.in_quiet_hours():
+                return
+            more = self._new_nodes_seen - 1
+            NotificationManager.notify(Notification(
+                notification_id="meshcore-newnode",
+                title="New node: %s" % name,
+                text="%s%s" % ("direct" if not hops else "%d hop%s away" % (hops, "" if hops == 1 else "s"),
+                               ", and %d more since the start" % more if more else ""),
+                intent=None,
+                app_fullname=MESHCORE_APP,
+            ))
+        except Exception as e:
+            print("MeshCore: new node notify error:", repr(e))
 
     def _post_dm_notification(self, pubkey_hex, name, msg):
         """Notify for an incoming DM unless the app is foreground (mirrors channels)."""

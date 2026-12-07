@@ -24,6 +24,7 @@ DEFAULTS = {
     "auto_advert_h": (int, 0),
     # a message that arrives while the app is not in front lights the LEDs in a colour per kind
     "led_notify": (bool, True),
+    "notify_new_node": (bool, False),
     # Chats tab: "recent" (newest message first) or "name"; channel list: "added" or "name"
     "chats_sort": (str, "recent"),
     "channel_sort": (str, "added"),
