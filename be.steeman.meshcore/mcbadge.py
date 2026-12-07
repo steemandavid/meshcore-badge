@@ -274,6 +274,7 @@ class MeshCoreHome(Activity):
                 fav = bool(c.get("fav"))
                 self._row(("contact", pub), self.contacts_list, "%s  %s" % (name, c.get("id", "")),
                           lambda p=pub, t=c.get("type"): self._open_contact(p, t),
+                          on_long=lambda p=pub: self._contact_menu(p),
                           sub=self._contact_sub(c),
                           badge=m.get_unread(pub),
                           buttons=[(STAR_SYMBOL, GREEN if fav else BTN_BG,
@@ -846,15 +847,7 @@ class MeshCoreHome(Activity):
                 items.insert(0, ("Mark read", lambda k=key[1]: m.clear_unread(k)))
             menu("Chats", items)
         elif tab == 1 and key and key[0] == "contact":
-            pub = key[1]
-            on = not m.is_favorite(pub)
-            c = m.get_contact(pub) or {}
-            menu(c.get("name") or "Contact", [
-                ("Chat", lambda: self._open_contact(pub, c.get("type"))),
-                ("Info", lambda: self._contact_info(pub)),
-                ("Unfavorite" if not on else "Favorite", lambda: self._favorite(pub, on)),
-                ("Remove", lambda: self._ask_delete_contact(pub, c.get("name"))),
-            ])
+            self._contact_menu(key[1])
         elif tab == 1:
             self._discovered_menu()
         elif tab == 2 and key and key[0] == "channel":
@@ -879,6 +872,18 @@ class MeshCoreHome(Activity):
                 topmenu.toggle_drawer()
             finally:
                 InputManager.set_drawer_open_disabled(True, cb=self._on_menu)
+
+    def _contact_menu(self, pub):
+        """MENU on a contact, or a long press on it."""
+        m = MeshCoreManager.get_instance()
+        on = not m.is_favorite(pub)
+        c = m.get_contact(pub) or {}
+        menu(c.get("name") or "Contact", [
+            ("Chat", lambda: self._open_contact(pub, c.get("type"))),
+            ("Info", lambda: self._contact_info(pub)),
+            ("Unfavorite" if not on else "Favorite", lambda: self._favorite(pub, on)),
+            ("Remove", lambda: self._ask_delete_contact(pub, c.get("name"))),
+        ])
 
     def _contact_info(self, pubkey_hex):
         self.startActivity(Intent(activity_class=ContactActivity, extras={"pubkey": pubkey_hex}))
@@ -1398,6 +1403,9 @@ class ContactActivity(Activity):
         super().__init__()
         self.pubkey = None
         self.list = None
+        self._trace_tag = None
+        self._ping_box = None
+        self._sub = None
 
     def onCreate(self):
         intent = self.getIntent()
@@ -1412,7 +1420,23 @@ class ContactActivity(Activity):
 
     def onResume(self, screen):
         super().onResume(screen)
-        self._fill()              # a favorite was toggpped, a route reset, the node heard again
+        self._fill()              # a favorite was toggled, a route reset, the node heard again
+        self._sub = lambda ev, data: self._on_event(ev, data)
+        MeshCoreManager.get_instance().add_subscriber(self._sub)
+
+    def onPause(self, screen):
+        super().onPause(screen)
+        if self._sub is not None:
+            MeshCoreManager.get_instance().remove_subscriber(self._sub)
+            self._sub = None
+
+    def _on_event(self, event, data):
+        if event == "trace" and data is not None and data == self._trace_tag:
+            r = MeshCoreManager.get_instance().trace_result(data) or {}
+            text = "\n".join(["Back after %.1f s" % ((r.get("ms") or 0) / 1000.0)] + (r.get("lines") or []))
+            self.update_ui_threadsafe_if_foreground(lambda: self._show_ping(text))
+        elif event == "contacts" and data == self.pubkey:
+            self.update_ui_threadsafe_if_foreground(self._fill)
 
     @staticmethod
     def _row(parent, title, value):
@@ -1455,6 +1479,49 @@ class ContactActivity(Activity):
         button(bar2, "Reset route", lambda: (m.reset_path(self.pubkey), notice("Route forgotten")),
                 grow=1)
         button(bar2, "Remove", lambda: self._ask_remove(m, c.get("name")), grow=1, color=RED)
+        bar3 = hrow(self.list)
+        button(bar3, "Set route", self._ask_route, grow=1)
+        button(bar3, "Ping route", lambda: self._ping(m), grow=1)
+        if path:
+            hint(self.list, "Route: %s (nearest repeater first)" % m.contact_route_text(self.pubkey))
+
+    def _ask_route(self):
+        m = MeshCoreManager.get_instance()
+        setting = {"key": "route", "title": "Route to this contact", "ui": "textarea",
+                   "placeholder": "72b5,8454 (empty = flood)",
+                   "note": "The repeaters to go through, nearest first, as hashes of 1, 2 or 3 "
+                           "bytes in hex (all the same length). Empty forgets the route."}
+        self.startActivityForResult(
+            Intent(activity_class=InputActivity,
+                   extras={"setting": setting, "value": m.contact_route_text(self.pubkey)}),
+            self._on_route)
+
+    def _on_route(self, result):
+        if not result or not result.get("result_code"):
+            return
+        text = (result.get("data", {}).get("value") or "").strip()
+        ok, err = MeshCoreManager.get_instance().set_contact_path(self.pubkey, text)
+        notice("Route set." if ok and text else ("Route forgotten." if ok else err))
+
+    def _ping(self, m):
+        ok, err, tag = m.trace_contact(self.pubkey)
+        if not ok:
+            notice(err or "Could not ping")
+            return
+        self._trace_tag = tag
+        self._ping_box = notice("Ping sent along the route. The answer shows here when it comes "
+                                "back; no answer means a hop did not pass it on.", "Ping")
+
+    def _show_ping(self, text):
+        """The answer replaces the "sent" box, which is often still open: a trace over one
+        repeater is back within two seconds."""
+        box, self._ping_box = self._ping_box, None
+        try:
+            if box is not None and box.is_valid():
+                box.close()
+        except Exception:
+            pass
+        notice(text, "Ping")
 
     def _open_chat(self):
         self.startActivity(Intent(activity_class=DMChatActivity, extras={"pubkey": self.pubkey}))
@@ -1513,6 +1580,7 @@ class ServerActivity(Activity):
         self.telem_btn = button(bar, "Telemetry", lambda: self._ask(
             mcbadge_req.REQ_GET_TELEMETRY, mcbadge_req.telemetry_request_data()), grow=1)
         self.nbr_btn = button(bar, "Neighbours", self._ask_neighbours, grow=1)
+        button(bar, "Trace", self._trace, grow=1)
         self.result = label(col, "")
         hint(col, "This app only reads from a server, also when the password makes it "
                   "administrator. Requests go over the air: an answer takes some seconds.")
@@ -1578,6 +1646,11 @@ class ServerActivity(Activity):
     def _on_event(self, event, data):
         if event == "server" and data and data[0] == self.pubkey:
             self._refresh()          # _refresh marshals to the UI thread itself
+        elif event == "trace" and data is not None and data == getattr(self, "_trace_tag", None):
+            r = MeshCoreManager.get_instance().trace_result(data) or {}
+            text = "\n".join(["Trace back after %.1f s" % ((r.get("ms") or 0) / 1000.0)]
+                             + (r.get("lines") or []))
+            self.update_ui_threadsafe_if_foreground(lambda: self.result.set_text(text))
 
     def _ask_password(self):
         pw = MeshCoreManager.get_instance().server_password(self.pubkey) or ""
@@ -1615,6 +1688,14 @@ class ServerActivity(Activity):
                 self.update_ui_threadsafe_if_foreground(lambda: notice(err or "Could not log in"))
         finally:
             self._busy = False
+
+    def _trace(self):
+        ok, err, tag = MeshCoreManager.get_instance().trace_server(self.pubkey)
+        if not ok:
+            notice(err or "Could not trace")
+            return
+        self._trace_tag = tag
+        self.update_ui_threadsafe_if_foreground(lambda: self.result.set_text("Trace sent..."))
 
     def _ask_neighbours(self):
         import os

@@ -161,13 +161,17 @@ def badge_label(parent, n):
     return bl
 
 
-def list_row(parent, title, on_open, sub=None, badge=0, buttons=(), icon=None, on_focus=None):
+def list_row(parent, title, on_open, sub=None, badge=0, buttons=(), icon=None, on_focus=None,
+             on_long=None):
     """One list row: a name button (tap / A = open), an optional second line, an unread badge
     and optional small buttons.
 
     buttons: [(symbol, color_or_None, callback)]. Everything stays a real button, so the row
     works with the joystick (focus ring + A) and with a tap. Returns the name button, so the
-    caller can put the focus back on it after rebuilding a list."""
+    caller can put the focus back on it after rebuilding a list.
+
+    on_long: a long press (touch) does this instead of opening: what MENU does for the focused
+    row, which a touch user has no other way to reach."""
     row = hrow(parent)
     row.set_flex_align(lv.FLEX_ALIGN.SPACE_BETWEEN, lv.FLEX_ALIGN.CENTER, lv.FLEX_ALIGN.CENTER)
     nb = dark(lv.button(row))
@@ -179,8 +183,23 @@ def list_row(parent, title, on_open, sub=None, badge=0, buttons=(), icon=None, o
                      - (BADGE_W + 6 if badge else 0))
     else:
         nb.set_flex_grow(1)
-    if on_open is not None:
-        nb.add_event_cb(lambda e: on_open(), lv.EVENT.CLICKED, None)
+    long_done = [False]       # LVGL still sends CLICKED on the release after a long press
+
+    def _clicked(e):
+        if long_done[0]:
+            long_done[0] = False
+            return
+        if on_open is not None:
+            on_open()
+
+    def _long(e):
+        long_done[0] = True
+        on_long()
+
+    if on_open is not None or on_long is not None:
+        nb.add_event_cb(_clicked, lv.EVENT.CLICKED, None)
+    if on_long is not None:
+        nb.add_event_cb(_long, lv.EVENT.LONG_PRESSED, None)
     if on_focus is not None:
         nb.add_event_cb(lambda e: on_focus(), lv.EVENT.FOCUSED, None)
     if sub:

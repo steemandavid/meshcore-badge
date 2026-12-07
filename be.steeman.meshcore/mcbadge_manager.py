@@ -27,7 +27,7 @@ from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              ROUTE_TYPE_FLOOD, ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_GRP_TXT,
                              PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_PATH,
                              PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_REQ,
-                             PAYLOAD_TYPE_ANON_REQ)
+                             PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_TRACE)
 from mcbadge_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
 from mcbadge_advert import (parse_advert, build_advert_appdata, advert_signed_message,
                              assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES, ADV_TYPE_ROOM, ADV_TYPE_REPEATER,
@@ -46,6 +46,7 @@ import mcbadge_presets   # noqa: F401
 import mcbadge_store     # noqa: F401
 import mcbadge_clock
 import mcbadge_scope
+import mcbadge_trace
 import mcbadge_req      # noqa: F401
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
@@ -1714,6 +1715,8 @@ class MeshCoreManager:
             pass
         elif pkt.payload_type == PAYLOAD_TYPE_RESPONSE and self._handle_response(pkt):
             pass
+        elif pkt.payload_type == PAYLOAD_TYPE_TRACE and self._handle_trace(pkt):
+            pass
         else:
             summary = pkt.summary()
             print("MeshCore packet #%d: %s  hex=%s" % (self._count, summary, msg.hex()))
@@ -2073,15 +2076,15 @@ class MeshCoreManager:
               % (contact.get("name") or pub_hex[:2], hops, "" if hops == 1 else "s"))
         self._save_contacts()
 
-    def _reset_path(self, pubkey_hex):
-        """The direct route stopped working -- forget it and flood again (resetPathTo)."""
+    def _reset_path(self, pubkey_hex, why="failed"):
+        """The direct route stopped working (or the user forgot it) -- flood again (resetPathTo)."""
         contact = self._contacts.get(pubkey_hex)
         if contact is None or not contact.get("path"):
             return
         contact["path"] = None
         contact["path_raw"] = 0
-        print("MeshCore: direct route to %s failed -- back to flooding"
-              % (contact.get("name") or pubkey_hex[:2]))
+        print("MeshCore: direct route to %s %s -- back to flooding"
+              % (contact.get("name") or pubkey_hex[:2], why))
         self._save_contacts()
 
     @staticmethod
@@ -2835,10 +2838,105 @@ class MeshCoreManager:
         """Send a text again as a new message. Returns (ok, err)."""
         return self.send_dm(pubkey_hex, text)
 
+    # --- routes by hand, and TRACE (F-CT-5, F-RP-4) ---------------------------- #
+    def set_contact_path(self, pubkey_hex, text):
+        """Set the route to a contact by hand: "72b5,8454" (nearest repeater first), all hops of
+        the same size; "" forgets it. Returns (ok, err)."""
+        c = self._contacts.get(pubkey_hex)
+        if c is None:
+            return (False, "not a contact")
+        try:
+            path, size = mcbadge_trace.parse_route_text(text)
+        except ValueError as e:
+            return (False, str(e))
+        if not path:
+            self.reset_path(pubkey_hex)
+            return (True, None)
+        c["path"] = path
+        c["path_raw"] = encode_path_len(len(path) // size, size)
+        self._save_contacts()
+        self._notify("contacts", pubkey_hex)
+        return (True, None)
+
+    def contact_route_text(self, pubkey_hex):
+        c = self._contacts.get(pubkey_hex) or {}
+        if not c.get("path"):
+            return ""
+        return mcbadge_trace.format_route(c["path"], ((c.get("path_raw") or 0) >> 6) + 1)
+
+    def send_trace(self, hashes, size, label=""):
+        """Send a TRACE that visits these repeater hashes in order. Returns (ok, err, tag)."""
+        problem = self._tx_ready()
+        if problem:
+            return (False, problem, None)
+        if not hashes:
+            return (False, "no repeaters to trace", None)
+        import os
+        tag = int.from_bytes(os.urandom(4), "little")
+        payload = mcbadge_trace.encode_trace(tag, 0, hashes, size)
+        pkt = MeshCorePacket(make_header(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_TRACE),
+                             encode_path_len(0), b"", payload)
+        self._traces = getattr(self, "_traces", {})
+        if len(self._traces) > 8:
+            self._traces.pop(next(iter(self._traces)))
+        self._traces[tag] = {"label": label, "sent_ms": self._now_ms(), "result": None}
+        try:
+            self._remember(pkt.packet_hash())
+        except Exception:
+            pass
+        self._enqueue_tx(pkt.to_bytes())
+        print("MeshCore: trace %08x sent (%s)" % (tag, label or mcbadge_trace.format_route(hashes, size)))
+        return (True, None, tag)
+
+    def trace_contact(self, pubkey_hex):
+        """Ping a contact's route: out to its last repeater and back (F-CT-5)."""
+        c = self._contacts.get(pubkey_hex) or {}
+        if not c.get("path"):
+            return (False, "no route to ping: the contact is reached by flooding", None)
+        hs = ((c.get("path_raw") or 0) >> 6) + 1
+        hashes, size = mcbadge_trace.round_trip(c["path"], hs)
+        return self.send_trace(hashes, size, c.get("name") or pubkey_hex[:2])
+
+    def trace_server(self, pubkey_hex):
+        """Trace to a repeater in direct range and back (F-RP-4); along its route if one is known."""
+        e = self._managed.get(pubkey_hex) or {}
+        own = bytes.fromhex(pubkey_hex[:4])
+        path = e.get("path") or b""
+        if path:
+            hs = ((e.get("path_raw") or 0) >> 6) + 1
+            hashes, size = mcbadge_trace.round_trip(bytes(path) + own[:hs], hs)
+        else:
+            hashes, size = own, 2
+        return self.send_trace(hashes, size, e.get("name") or self.name_by_prefix(pubkey_hex)
+                               or pubkey_hex[:2])
+
+    def trace_result(self, tag):
+        """None while waiting; else {"lines", "snrs", ...}."""
+        return (getattr(self, "_traces", {}).get(tag) or {}).get("result")
+
+    def _handle_trace(self, pkt):
+        if not pkt.is_route_direct():
+            return False
+        d = mcbadge_trace.parse_trace(pkt.payload, pkt.path)
+        traces = getattr(self, "_traces", {})
+        if d is None or d["tag"] not in traces or not d["done"]:
+            return False
+        t = traces[d["tag"]]
+        if t["result"] is not None:
+            return True                                    # a second copy
+        d["final_snr"] = pkt.snr
+        d["ms"] = self._ms_since(t["sent_ms"])
+        d["lines"] = mcbadge_trace.format_trace(
+            d, lambda h: self.name_by_prefix(h, include_self=False), pkt.snr)
+        t["result"] = d
+        print("MeshCore: trace %08x back after %s ms: %s" % (d["tag"], d["ms"], "; ".join(d["lines"])))
+        self._notify("trace", d["tag"])
+        return True
+
     def reset_path(self, pubkey_hex):
         """Forget the learned route to a contact: the next DM floods, and the contact teaches
         the route again with its PATH-return."""
-        self._reset_path(pubkey_hex)
+        self._reset_path(pubkey_hex, "forgotten")
         self._notify("contacts", pubkey_hex)
 
     # --- this node's position ------------------------------------------------ #
