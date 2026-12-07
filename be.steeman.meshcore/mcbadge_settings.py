@@ -25,6 +25,10 @@ DEFAULTS = {
     # a message that arrives while the app is not in front lights the LEDs in a colour per kind
     "led_notify": (bool, True),
     "notify_new_node": (bool, False),
+    # The MeshCore phone app uses the badge as its radio over Bluetooth (F-CP-1); the PIN it
+    # pairs with is made on first use (0 = not made yet)
+    "companion": (bool, False),
+    "companion_pin": (int, 0),
     # Chats tab: "recent" (newest message first) or "name"; channel list: "added" or "name"
     "chats_sort": (str, "recent"),
     "channel_sort": (str, "added"),
@@ -66,6 +70,7 @@ _RANGES = {
     "quiet_start": (0, 23),
     "quiet_end": (0, 23),
     "auto_add_hops": (0, 5),
+    "companion_pin": (0, 999999),
 }
 
 

@@ -1,0 +1,230 @@
+"""BLE transport for the companion protocol (F-CP-1): the Nordic UART service the MeshCore
+firmware offers (src/helpers/esp32/SerialBLEInterface.cpp), one frame per write and per
+notification.
+
+  service  6E400001-B5A3-F393-E0A9-E50E24DCCA9E
+  RX       6E400002-...  the app writes a command frame
+  TX       6E400003-...  we notify an answer or push frame
+
+Pairing as the firmware does it: a fixed 6-digit PIN that the badge shows and the phone types
+(passkey entry, MITM, bonded). Writes need an authenticated link, so an app that is not
+paired cannot send a command. Bonds are kept in the app's store, so the phone stays paired
+across a reboot of the badge.
+
+The IRQ handler only queues: frames are handled and sent on the manager's worker thread, in
+`pump`, which is where the radio is driven too.
+"""
+
+try:
+    import bluetooth
+except ImportError:          # the desktop: the module loads, a transport cannot be made
+    bluetooth = None
+
+_IRQ_CENTRAL_CONNECT = 1
+_IRQ_CENTRAL_DISCONNECT = 2
+_IRQ_GATTS_WRITE = 3
+_IRQ_MTU_EXCHANGED = 21
+_IRQ_ENCRYPTION_UPDATE = 28
+_IRQ_GET_SECRET = 29
+_IRQ_SET_SECRET = 30
+_IRQ_PASSKEY_ACTION = 31
+
+_FLAG_READ = 0x0002
+_FLAG_WRITE_NO_RESPONSE = 0x0004
+_FLAG_WRITE = 0x0008
+_FLAG_NOTIFY = 0x0010
+_FLAG_WRITE_ENCRYPTED = 0x1000
+_FLAG_WRITE_AUTHENTICATED = 0x2000
+
+_IO_DISPLAY_ONLY = 0
+_PASSKEY_ACTION_DISPLAY = 3
+
+UART_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+RX_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+TX_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+_UART_UUID_LE = bytes(reversed(bytes.fromhex("6E400001B5A3F393E0A9E50E24DCCA9E")))
+
+MAX_BONDS = 8
+BOND_STORE = "ble-bonds"
+
+
+def _adv(name):
+    """Advertising data: flags and the service UUID; the name goes in the scan response."""
+    adv = bytes([2, 0x01, 0x06]) + bytes([17, 0x07]) + _UART_UUID_LE
+    n = name.encode("utf-8")[:29]
+    resp = bytes([len(n) + 1, 0x09]) + n
+    return adv, resp
+
+
+class BleTransport:
+    def __init__(self, companion, name, pin, store=None):
+        self.c = companion
+        self.name = name
+        self.pin = int(pin)
+        self.store = store
+        self.conn = None
+        self.mtu = 23
+        self.encrypted = False
+        self.paired = False
+        self._pending = None
+        self._secrets = {}
+        self._bonds_dirty = False
+        self._load_bonds()
+        if bluetooth is None:
+            raise OSError("no bluetooth on this platform")
+        self.ble = bluetooth.BLE()
+        self.ble.active(True)
+        self.ble.config(gap_name=name[:29])
+        self.ble.config(io=_IO_DISPLAY_ONLY, mitm=True, bond=True, le_secure=True)
+        try:
+            self.ble.config(mtu=256)
+        except Exception:
+            pass
+        self.ble.irq(self._irq)
+        ((self.tx, self.rx),) = self.ble.gatts_register_services((
+            (bluetooth.UUID(UART_UUID), ((bluetooth.UUID(TX_UUID), _FLAG_READ | _FLAG_NOTIFY),
+                                         (bluetooth.UUID(RX_UUID), _FLAG_WRITE | _FLAG_WRITE_NO_RESPONSE |
+                                          _FLAG_WRITE_ENCRYPTED | _FLAG_WRITE_AUTHENTICATED))),))
+        self.ble.gatts_set_buffer(self.rx, 256, False)
+        self._advertise()
+
+    def _advertise(self):
+        adv, resp = _adv(self.name)
+        try:
+            self.ble.gap_advertise(100000, adv_data=adv, resp_data=resp, connectable=True)
+        except Exception as e:
+            print("MeshCore BLE: advertise failed:", repr(e))
+
+    def stop(self):
+        try:
+            if self.conn is not None:
+                self.ble.gap_disconnect(self.conn)
+        except Exception:
+            pass
+        try:
+            self.ble.gap_advertise(None)
+            self.ble.irq(None)
+            self.ble.active(False)
+        except Exception as e:
+            print("MeshCore BLE: stop:", repr(e))
+        self.conn = None
+        self.c.set_connected(False)
+
+    def status(self):
+        return {"connected": self.conn is not None, "paired": self.paired,
+                "mtu": self.mtu, "app": self.c.app_name if self.conn is not None else ""}
+
+    # --- IRQ: short, only bookkeeping and queueing ------------------------------ #
+    def _irq(self, event, data):
+        if event == _IRQ_CENTRAL_CONNECT:
+            self.conn = data[0]
+            self.mtu = 23
+            self.encrypted = self.paired = False
+            self._pending = None
+            self.c.set_connected(True)
+            print("MeshCore BLE: phone connected")
+        elif event == _IRQ_CENTRAL_DISCONNECT:
+            self.conn = None
+            self.encrypted = self.paired = False
+            self._pending = None
+            self.c.set_connected(False)
+            print("MeshCore BLE: phone disconnected")
+            self._advertise()
+        elif event == _IRQ_GATTS_WRITE:
+            conn, handle = data[0], data[1]
+            if handle == self.rx:
+                self.c.feed(self.ble.gatts_read(self.rx))
+        elif event == _IRQ_MTU_EXCHANGED:
+            self.mtu = data[1]
+        elif event == _IRQ_ENCRYPTION_UPDATE:
+            conn, encrypted, authenticated, bonded, key_size = data
+            self.encrypted = bool(encrypted)
+            self.paired = bool(authenticated)
+            print("MeshCore BLE: encrypted=%s authenticated=%s bonded=%s" % (
+                encrypted, authenticated, bonded))
+        elif event == _IRQ_PASSKEY_ACTION:
+            conn, action, passkey = data
+            if action == _PASSKEY_ACTION_DISPLAY:
+                self.ble.gap_passkey(conn, action, self.pin)
+            else:
+                self.ble.gap_passkey(conn, action, 0)     # not a pairing we offer
+        elif event == _IRQ_SET_SECRET:
+            sec_type, key, value = data
+            return self._set_secret(sec_type, key, value)
+        elif event == _IRQ_GET_SECRET:
+            sec_type, index, key = data
+            return self._get_secret(sec_type, index, key)
+
+    # --- bonds ----------------------------------------------------------------------- #
+    def _set_secret(self, sec_type, key, value):
+        k = (sec_type, bytes(key))
+        if value is None:
+            self._secrets.pop(k, None)
+        else:
+            self._secrets[k] = bytes(value)
+            while len(self._secrets) > MAX_BONDS * 4:
+                self._secrets.pop(next(iter(self._secrets)))
+        self._bonds_dirty = True       # written by pump: no file I/O inside the BLE stack
+        return True
+
+    def _get_secret(self, sec_type, index, key):
+        if key is None:
+            i = 0
+            for (t, _k), v in self._secrets.items():
+                if t == sec_type:
+                    if i == index:
+                        return v
+                    i += 1
+            return None
+        return self._secrets.get((sec_type, bytes(key)))
+
+    def _load_bonds(self):
+        if self.store is None:
+            return
+        try:
+            for t, k, v in self.store.load(BOND_STORE, []) or []:
+                self._secrets[(t, bytes.fromhex(k))] = bytes.fromhex(v)
+        except Exception as e:
+            print("MeshCore BLE: bonds not loaded:", repr(e))
+
+    def _save_bonds(self):
+        if self.store is None:
+            return
+        try:
+            self.store.save(BOND_STORE, [[t, k.hex(), v.hex()] for (t, k), v in self._secrets.items()])
+        except Exception as e:
+            print("MeshCore BLE: bonds not saved:", repr(e))
+
+    def forget_bonds(self):
+        self._secrets = {}
+        if self.store is not None:
+            try:
+                self.store.remove(BOND_STORE)
+            except Exception:
+                pass
+
+    # --- worker thread ----------------------------------------------------------------- #
+    def pump(self):
+        """Handle received commands and send what is waiting. True when it did something."""
+        did = self.c.poll()
+        if self._bonds_dirty:
+            self._bonds_dirty = False
+            self._save_bonds()
+        for _ in range(4):
+            if self.conn is None:
+                return did
+            f = self._pending if self._pending is not None else self.c.take_out()
+            if f is None:
+                return did
+            if len(f) > self.mtu - 3:
+                print("MeshCore BLE: frame of %d bytes over MTU %d dropped" % (len(f), self.mtu))
+                self._pending = None
+                continue
+            try:
+                self.ble.gatts_notify(self.conn, self.tx, f)
+                self._pending = None
+                did = True
+            except OSError:
+                self._pending = f          # the stack is busy: try again next time
+                return did
+        return did

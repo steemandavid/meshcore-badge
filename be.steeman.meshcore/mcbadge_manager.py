@@ -50,6 +50,8 @@ import mcbadge_scope
 import mcbadge_trace
 import mcbadge_geo
 import mcbadge_req      # noqa: F401
+import mcbadge_companion
+import mcbadge_ble
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
 # mcbadge_presets). This is the default: EU/UK (Narrow), the MeshCore configuration used in
@@ -219,6 +221,9 @@ NICKNAME_PREFS = MESHCORE_APP
 COMPAT_AUTODISABLE_PREF = "compat_autodisabled"
 
 
+BLE_START_AFTER_S = 30   # the phone app link starts this long after boot at the earliest
+
+
 class MeshCoreManager:
 
     _instance = None
@@ -243,6 +248,10 @@ class MeshCoreManager:
         except Exception:
             self._radio_lock = _DummyLock()
         self._subscribers = []
+        self._companion = None          # the phone app link (F-CP-1), made on the worker
+        self._ble = None
+        self._ble_failed = False
+        self._jobs = []                 # work that found no thread of its own (_spawn)
         self._sim_started = False
         self._rx_queue = []                      # (raw, rssi, snr) awaiting processing
         self._tx_queue = []                      # (raw packet, earliest ticks_ms) awaiting transmit
@@ -851,14 +860,7 @@ class MeshCoreManager:
             return
         self._last_advert_ms = now
         self._advert_thread_running = True
-        try:
-            import _thread
-            from mpos import TaskManager
-            _thread.stack_size(TaskManager.good_stack_size())
-            _thread.start_new_thread(self._auto_advert_thread, ())
-        except Exception as e:
-            self._advert_thread_running = False
-            print("MeshCore: could not start auto-advert thread:", repr(e))
+        self._spawn(self._auto_advert_thread, (), "auto-advert")
 
     def _auto_advert_thread(self):
         try:
@@ -1078,14 +1080,36 @@ class MeshCoreManager:
             print("MeshCoreManager: radio bring-up already in progress, ignoring")
             return
         self._bringup_in_progress = True
+        self._spawn(self._radio_init_thread, (), "radio init")
+
+    def _spawn(self, fn, args=(), what="job"):
+        """Run fn(*args) on a thread of its own. A thread stack comes from internal RAM, and
+        with Bluetooth on (F-CP-1) there is none left for one: then the worker runs the job
+        between its other work, and the caller sees no difference except the wait. Without
+        a worker it runs right here. True when it got a thread."""
         try:
             import _thread
-            from mpos import TaskManager
-            _thread.stack_size(TaskManager.good_stack_size())
-            _thread.start_new_thread(self._radio_init_thread, ())
+            try:
+                from mpos import TaskManager
+                _thread.stack_size(TaskManager.good_stack_size())
+            except Exception:
+                pass
+            _thread.start_new_thread(fn, tuple(args))
+            return True
         except Exception as e:
-            self._bringup_in_progress = False
-            print("MeshCoreManager: could not start radio init:", repr(e))
+            print("MeshCore: no thread for %s (%r), the worker runs it" % (what, e))
+        if self._worker_running:
+            self._jobs.append((fn, tuple(args), what))
+        else:
+            fn(*args)
+        return False
+
+    def _run_job(self):
+        fn, args, what = self._jobs.pop(0)
+        try:
+            fn(*args)
+        except Exception as e:
+            print("MeshCore: %s failed: %r" % (what, e))
 
     def _reset_lora_via_ch32(self):
         """Hardware-reset the SX1262 via the CH32 expander (config reg 0x16): hold LoRa in
@@ -1299,14 +1323,7 @@ class MeshCoreManager:
         if not any(c.get("secret") is None for c in self._contacts.values()):
             return
         self._secrets_thread_running = True
-        try:
-            import _thread
-            from mpos import TaskManager
-            _thread.stack_size(TaskManager.good_stack_size())
-            _thread.start_new_thread(self._secret_precompute_thread, ())
-        except Exception as e:
-            self._secrets_thread_running = False
-            print("MeshCoreManager: could not start secret precompute:", repr(e))
+        self._spawn(self._secret_precompute_thread, (), "secret precompute")
 
     def _secret_precompute_thread(self):
         try:
@@ -1673,8 +1690,14 @@ class MeshCoreManager:
             # to run only when there was nothing to do, so a queue that kept the loop busy kept
             # a wedged radio wedged.
             self._rx_watchdog()
-            # 5) Idle: retries, flushing the histories, adverts, retention.
-            if not did_rx and not did_proc and not did_tx:
+            # 5) The phone app link: commands in, answers and pushes out. Then one job that
+            #    found no thread of its own (_spawn).
+            did_app = self._companion_tick()
+            if self._jobs:
+                self._run_job()
+                did_app = True
+            # 6) Idle: retries, flushing the histories, adverts, retention.
+            if not did_rx and not did_proc and not did_tx and not did_app:
                 if self._retries:
                     try:
                         self._retry_tick()
@@ -1688,9 +1711,92 @@ class MeshCoreManager:
                 time.sleep(0.02)   # portable (MicroPython + CPython)
             else:
                 time.sleep_ms(2)   # never spin: the badge has other threads to run
+        self._stop_companion()
         self._worker_running = False
         self._flush_dirty_history()   # persist anything pending as the worker exits
         self._flush_channels()
+
+    # --- the MeshCore phone app over Bluetooth (F-CP-1) ---------------------- #
+    def companion_pin(self):
+        """The 6-digit PIN the phone pairs with, made on first use."""
+        pin = self.get_setting("companion_pin")
+        if not pin or pin < 100000:
+            import os
+            pin = 100000 + int.from_bytes(os.urandom(4), "big") % 900000
+            self._settings.set("companion_pin", pin)
+        return pin
+
+    def companion_status(self):
+        """For the settings screen: {"on", "running", "connected", "paired", "app", "pin",
+        "name", "failed"}."""
+        st = {"on": bool(self.get_setting("companion")), "running": self._ble is not None,
+              "connected": False, "paired": False, "app": "", "pin": self.companion_pin(),
+              "name": self._companion_name(), "failed": self._ble_failed}
+        if self._ble is not None:
+            try:
+                st.update(self._ble.status())
+            except Exception:
+                pass
+        return st
+
+    def _companion_name(self):
+        return "MeshCore-" + self.nickname()
+
+    def _companion_tick(self):
+        """On the worker thread: start or stop the Bluetooth link as the setting says, and
+        move its frames. True when it did something."""
+        want = bool(self.get_setting("companion")) and not simulation_mode
+        if not want:
+            self._ble_failed = False
+            if self._ble is not None:
+                self._stop_companion()
+            return False
+        if self._ble is None:
+            if self._ble_failed:
+                return False
+            # Bluetooth takes nearly all internal RAM, where thread stacks come from: start it
+            # once the radio is up and the OS has finished booting (its own threads).
+            if (not self._radio_ready or self._bringup_in_progress or not self.has_identity()
+                    or self._uptime_s() < BLE_START_AFTER_S):
+                return False
+            try:
+                if self._companion is None:
+                    self._companion = mcbadge_companion.Companion(self, self.companion_pin())
+                self._ble = mcbadge_ble.BleTransport(self._companion, self._companion_name(),
+                                                     self.companion_pin(), self._store)
+                print("MeshCore: phone app link on, as %s" % self._companion_name())
+            except Exception as e:
+                self._ble_failed = True
+                self._ble = None
+                print("MeshCore: phone app link failed to start:", repr(e))
+                return False
+        try:
+            return self._ble.pump()
+        except Exception as e:
+            print("MeshCore: phone app link error:", repr(e))
+            return False
+
+    def _stop_companion(self):
+        if self._ble is not None:
+            try:
+                self._ble.stop()
+            except Exception as e:
+                print("MeshCore: phone app link stop:", repr(e))
+            self._ble = None
+            print("MeshCore: phone app link off")
+        if self._companion is not None:
+            self._companion.close()
+            self._companion = None
+
+    def companion_forget_phones(self):
+        """Forget every paired phone (they pair again with the PIN)."""
+        if self._ble is not None:
+            self._ble.forget_bonds()
+        else:
+            try:
+                self._store.remove(mcbadge_ble.BOND_STORE)
+            except Exception:
+                pass
 
     @staticmethod
     def _meta(rssi, snr):

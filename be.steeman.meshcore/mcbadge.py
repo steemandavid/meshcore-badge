@@ -658,6 +658,7 @@ class MeshCoreHome(Activity):
 
         button(tab, "Restart radio", self._restart_radio)
         button(tab, "Packet log", lambda: self.startActivity(Intent(activity_class=PacketLogActivity)))
+        button(tab, "Phone app (Bluetooth)", lambda: self.startActivity(Intent(activity_class=PhoneAppActivity)))
 
         button(tab, "Messaging settings", self._open_message_settings)
         button(tab, "Notifications & adverts", self._open_notify_settings)
@@ -1157,6 +1158,71 @@ class DiscoverActivity(Activity):
                      sub="heard us at SNR %.1f, we hear it at %s%s" % (
                          r["snr_in"], "SNR %.1f" % r["snr_out"] if r.get("snr_out") is not None else "?",
                          ", %d dBm" % r["rssi"] if r.get("rssi") is not None else ""))
+
+
+class PhoneAppActivity(Activity):
+    """The MeshCore phone app uses the badge as its radio over Bluetooth (F-CP-1): on/off, the
+    name and PIN to pair with, and whether a phone is connected. Refreshed every 2 s."""
+
+    def __init__(self):
+        super().__init__()
+        self.state = None
+        self.toggle = None
+        self._timer = None
+
+    def onCreate(self):
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        label(col, "Phone app (Bluetooth)", lv.font_montserrat_16)
+        self.state = label(col, "", lv.font_montserrat_14)
+        self.toggle = button(col, "Turn on", self._toggle)
+        button(col, "Forget paired phones", self._forget)
+        label(col, "In the MeshCore app, add a Bluetooth device and pick the name above; "
+                   "type the PIN when the phone asks. The badge stays a normal node: its "
+                   "contacts, channels and messages are what the app shows. Bluetooth "
+                   "takes most of the badge's fast memory, so leave it off when you do not "
+                   "use it.", lv.font_montserrat_12)
+        self.setContentView(col)
+
+    def onResume(self, screen):
+        super().onResume(screen)
+        self._timer = lv.timer_create(lambda t: self._tick(), 2000, None)
+        self._tick()
+
+    def onPause(self, screen):
+        super().onPause(screen)
+        if self._timer is not None:
+            self._timer.delete()
+            self._timer = None
+
+    def _tick(self):
+        if self.state is None:
+            return
+        st = MeshCoreManager.get_instance().companion_status()
+        if not st["on"]:
+            text = "Off."
+        elif st["failed"]:
+            text = "Bluetooth could not start. Turn it off and on again."
+        elif not st["running"]:
+            text = "Starting (after the radio is up)..."
+        elif st["connected"]:
+            text = "Connected%s%s." % (", paired" if st["paired"] else ", not paired yet",
+                                      (": " + st["app"]) if st["app"] else "")
+        else:
+            text = "Waiting for a phone."
+        self.state.set_text("%s\nName: %s\nPIN: %06d" % (text, st["name"], st["pin"]))
+        self.toggle.get_child(0).set_text("Turn off" if st["on"] else "Turn on")
+
+    def _toggle(self):
+        m = MeshCoreManager.get_instance()
+        m.set_setting("companion", not m.get_setting("companion"))
+        self._tick()
+
+    def _forget(self):
+        confirm("Forget every paired phone? They pair again with the PIN.",
+                lambda: MeshCoreManager.get_instance().companion_forget_phones(), yes="Forget")
 
 
 class PacketLogActivity(Activity):
