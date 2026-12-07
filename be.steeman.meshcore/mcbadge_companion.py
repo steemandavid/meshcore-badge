@@ -100,6 +100,12 @@ def _pad(data, n):
     return data + b"\x00" * (n - len(data))
 
 
+def _name32(name):
+    """A name for a 32-byte field: at most 31 bytes, so a NUL always ends it (the phone app
+    reads it as a C string), and never cut inside a UTF-8 character."""
+    return _pad(mcbadge_channel.utf8_cut((name or "").encode("utf-8"), 31), 32)
+
+
 def _cstr(frame, start=0):
     """Text up to the first NUL (or the end), as str; bad UTF-8 is replaced."""
     raw = bytes(frame[start:])
@@ -143,7 +149,7 @@ def contact_frame(code, c, lastmod=0):
     flags = 1 if c.get("fav") else 0
     return (bytes([code]) + bytes.fromhex(c["pubkey"]) +
             bytes([int(c.get("type") or ADV_TYPE_CHAT) & 0xFF, flags, plen & 0xFF]) +
-            _pad(path, MAX_PATH) + _pad((c.get("name") or "").encode("utf-8"), 32) +
+            _pad(path, MAX_PATH) + _name32(c.get("name")) +
             struct.pack("<IiiI", int(c.get("advert_ts") or c.get("timestamp") or 0) & 0xFFFFFFFF,
                         _e6(c.get("lat")), _e6(c.get("lon")), int(lastmod) & 0xFFFFFFFF))
 
@@ -270,9 +276,13 @@ class Companion:
         elif cmd == CMD_SET_DEVICE_TIME and n >= 5:
             self._set_time(struct.unpack_from("<I", f, 1)[0])
         elif cmd == CMD_SEND_SELF_ADVERT:
-            res = m.advertise()
-            ok = res[0] if isinstance(res, tuple) else res
-            self._ok() if ok is not False else self._err(ERR_BAD_STATE)
+            # byte 1: 1 = flood, else zero-hop (as the firmware). Signing takes ~1.7 s: a job,
+            # so the worker keeps receiving; answered at once, like the firmware does.
+            if m.get_identity()[0] is None:
+                self._err(ERR_BAD_STATE)
+            else:
+                m._spawn(m.advertise, (n >= 2 and f[1] == 1,), "advert")
+                self._ok()
         elif cmd == CMD_SET_ADVERT_NAME and n >= 2:
             name = _cstr(f, 1).strip()[:31]
             self._ok() if name and m.set_nickname(name) is not False else self._err(ERR_ILLEGAL_ARG)
@@ -292,6 +302,12 @@ class Companion:
         else:
             self._err(ERR_UNSUPPORTED)
 
+    def _max_contacts(self):
+        try:
+            return int(self.m.get_setting("max_contacts"))
+        except Exception:
+            return MAX_CONTACTS
+
     def _now(self):
         try:
             return self.m.now_s()
@@ -299,7 +315,7 @@ class Companion:
             return None
 
     def _device_info(self):
-        return (struct.pack("<BBBBI", RESP_DEVICE_INFO, FIRMWARE_VER_CODE, MAX_CONTACTS // 2,
+        return (struct.pack("<BBBBI", RESP_DEVICE_INFO, FIRMWARE_VER_CODE, min(255, self._max_contacts() // 2),
                             MAX_CHANNELS, self.pin & 0xFFFFFFFF) +
                 _pad(BUILD_DATE.encode(), 12) + _pad(MANUFACTURER.encode(), 40) +
                 _pad(("badge-" + self._app_version()).encode(), 20) + bytes([0, 0]))
@@ -326,7 +342,7 @@ class Companion:
                 struct.pack("<IIBB", int(round(float(r.get("freq") or 0) * 1000)),
                             int(round(float(r.get("bw") or 0) * 1000)),
                             int(r.get("sf") or 0), int(r.get("cr") or 0)) +
-                m.nickname().encode("utf-8")[:31])
+                mcbadge_channel.utf8_cut(m.nickname().encode("utf-8"), 31))
 
     def _send_contacts(self, since):
         contacts = self.m.get_contacts()
@@ -351,7 +367,7 @@ class Companion:
         name = _cstr(bytes(f[100:132])) if len(f) >= 132 else ""
         m = self.m
         if m.get_contact(pub) is None:
-            if len(m.get_contacts()) >= MAX_CONTACTS:
+            if len(m.get_contacts()) >= self._max_contacts():
                 self._err(ERR_TABLE_FULL)
                 return
             ok, err = m.add_contact(pub, name or None, ctype)
@@ -456,7 +472,7 @@ class Companion:
         chans = self.m.get_channels()[:MAX_CHANNELS]
         if idx < len(chans):
             ch = chans[idx]
-            self._write(bytes([RESP_CHANNEL_INFO, idx]) + _pad(ch.name.encode("utf-8"), 32) +
+            self._write(bytes([RESP_CHANNEL_INFO, idx]) + _name32(ch.name) +
                         _pad(ch.secret, 16))
         elif idx < MAX_CHANNELS:
             # an empty slot, as the firmware reports one

@@ -200,6 +200,15 @@ def test_adverts():
     print("adverts: ok")
 
 
+
+def test_names_end_on_a_character():
+    import mcbadge_companion as mc
+    field = mc._name32("é" * 20)            # 40 bytes in UTF-8
+    _assert(len(field) == 32 and field[-1] == 0, field)
+    field[:field.index(0)].decode("utf-8")  # no cut character
+    print("names end on a character: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

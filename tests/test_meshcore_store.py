@@ -71,6 +71,15 @@ def test_save_never_raises(d):
     print("save never raises: ok")
 
 
+
+def test_long_names_do_not_share_a_file():
+    from mcbadge_store import safe_name
+    a, b = safe_name("é" * 40 + "a"), safe_name("é" * 40 + "b")
+    assert a != b and len(a) <= 80 and len(b) <= 80, (a, b)
+    assert safe_name("dm-" + "ab" * 32) == "dm-" + "ab" * 32    # short names: unchanged
+    print("long names do not share a file: ok")
+
+
 if __name__ == "__main__":
     d = tempfile.mkdtemp(prefix="meshcore_store_")
     n = 0

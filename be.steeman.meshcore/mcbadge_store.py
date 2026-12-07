@@ -22,7 +22,15 @@ def safe_name(s):
             out.append(chr(b))            # 0-9 A-Z a-z  -  .  _
         else:
             out.append("_%02x" % b)
-    return "".join(out)[:80]
+    name = "".join(out)
+    if len(name) <= 80:
+        return name                        # unchanged: existing files keep their names
+    # Cut to fit: two long names with the same start must not share a file, so the cut
+    # name ends in a checksum of the whole key.
+    h = 0
+    for b in str(s).encode("utf-8"):
+        h = (h * 31 + b) & 0xFFFFFFFF
+    return "%s~%08x" % (name[:71], h)
 
 
 def atomic_write(path, text):

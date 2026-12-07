@@ -83,6 +83,7 @@ class MeshCoreHome(Activity):
         self.backup_id_btn = None
         self.advert_btn = None
         self.share_qr_btn = None
+        self.new_id_btn = None
         self.service_btn = None
         self.service_btn_label = None
         self.diag_label = None
@@ -624,7 +625,7 @@ class MeshCoreHome(Activity):
 
         svc_note = label(tab, "On = run the LoRa node (receive in the background + send). "
                               "Off = radio idle. You'll be asked to confirm. Turn off before "
-                              "using another LoRa app.", lv.font_montserrat_12)
+                              "using another LoRa app.", lv.font_montserrat_14)
 
         # --- live radio diagnostics (updated by a timer while this screen is open) ---
         diag_box = lv.obj(tab)
@@ -655,6 +656,7 @@ class MeshCoreHome(Activity):
         self.backup_id_btn = button(tab, "Backup keys to SD", self._backup_identity)
         self.advert_btn = button(tab, "Advertise now", self._advertise_now)
         self.share_qr_btn = button(tab, "Share my contact (QR)", self._share_contact)
+        self.new_id_btn = button(tab, "New identity...", self._ask_new_identity)
 
         button(tab, "Restart radio", self._restart_radio)
         button(tab, "Packet log", lambda: self.startActivity(Intent(activity_class=PacketLogActivity)))
@@ -666,7 +668,7 @@ class MeshCoreHome(Activity):
         button(tab, "Position & backup", self._open_position)
 
         label(tab, "Your name is the sender on public # channels. An identity "
-                   "(Ed25519 keypair) is needed to advertise and for DMs.", lv.font_montserrat_12)
+                   "(Ed25519 keypair) is needed to advertise and for DMs.", lv.font_montserrat_14)
 
         self._refresh_identity()
         self._refresh_radio()
@@ -711,18 +713,28 @@ class MeshCoreHome(Activity):
             self.backup_id_btn.remove_flag(lv.obj.FLAG.HIDDEN)
             self.advert_btn.remove_flag(lv.obj.FLAG.HIDDEN)
             self.share_qr_btn.remove_flag(lv.obj.FLAG.HIDDEN)
+            self._show(self.new_id_btn, not (m.is_keygen_running() or self._keygen_busy))
         elif m.is_keygen_running() or self._keygen_busy:
             self.identity_label.set_text("Generating identity...\n(first start -- takes a while)")
             self.gen_id_btn.add_flag(lv.obj.FLAG.HIDDEN)
             self.backup_id_btn.add_flag(lv.obj.FLAG.HIDDEN)
             self.advert_btn.add_flag(lv.obj.FLAG.HIDDEN)
             self.share_qr_btn.add_flag(lv.obj.FLAG.HIDDEN)
+            self._show(self.new_id_btn, False)
         else:
             self.identity_label.set_text("Identity: not generated")
             self._show(self.gen_id_btn, True)
             self._show(self.backup_id_btn, False)
             self._show(self.advert_btn, False)
             self._show(self.share_qr_btn, False)
+            self._show(self.new_id_btn, False)
+
+    def _ask_new_identity(self):
+        """F-ID-5: a new identity replaces the old one; there is no way back without a backup."""
+        confirm("Make a NEW identity?\nThis badge becomes a different node: contacts must add "
+                "it again, DMs to the old one do not arrive, and saved server passwords cannot "
+                "be read any more. Make a backup to SD first if you may want the old one back.",
+                self._generate_identity, yes="New identity", no="Cancel")
 
     @staticmethod
     def _show(widget, on):
@@ -748,13 +760,25 @@ class MeshCoreHome(Activity):
             self._generate_identity_thread()
 
     def _generate_identity_thread(self):
+        pub = None
         try:
-            MeshCoreManager.get_instance().generate_identity()
+            pub = MeshCoreManager.get_instance().generate_identity()
+        except Exception as e:
+            print("MeshCoreHome: keygen failed:", repr(e))
         finally:
             self._keygen_busy = False
-        self.update_ui_threadsafe_if_foreground(self._refresh_identity)
+        self.update_ui_threadsafe_if_foreground(
+            lambda: (self._refresh_identity(),
+                     None if pub else self.identity_label.set_text(
+                         self.identity_label.get_text() + "\nCould not make an identity.")))
 
     def _backup_identity(self):
+        confirm("The backup file holds the PRIVATE key: whoever has it can be this badge on "
+                "the mesh and read its DMs. Keep the SD card to yourself, or delete the file "
+                "after copying it somewhere safe.", self._backup_identity_now,
+                yes="Back up", no="Cancel")
+
+    def _backup_identity_now(self):
         ok, info = MeshCoreManager.get_instance().backup_identity_to_sd()
         msg = ("Backed up to %s" % info) if ok else ("Backup failed: %s" % info)
         print("MeshCoreHome: backup ->", msg)
@@ -762,9 +786,14 @@ class MeshCoreHome(Activity):
             lambda: self.identity_label.set_text(self.identity_label.get_text() + "\n" + msg))
 
     def _advertise_now(self):
+        menu("Advertise", [("Everyone (via repeaters)", lambda: self._advertise(True)),
+                           ("Nearby only (zero hop)", lambda: self._advertise(False))])
+
+    def _advertise(self, flood):
         # signing is slow -> run off the UI thread; ignore re-taps while busy
         if self._advert_busy:
             return
+        self._advert_flood = flood
         self._advert_busy = True
         self.update_ui_threadsafe_if_foreground(
             lambda: self.identity_label.set_text(self.identity_label.get_text() + "\nAdvertising..."))
@@ -777,8 +806,11 @@ class MeshCoreHome(Activity):
             self._advertise_thread()
 
     def _advertise_thread(self):
+        ok, err = False, "?"
         try:
-            ok, err = MeshCoreManager.get_instance().advertise()
+            ok, err = MeshCoreManager.get_instance().advertise(getattr(self, "_advert_flood", True))
+        except Exception as e:
+            err = str(e) or repr(e)
         finally:
             self._advert_busy = False
         line = "Advertised." if ok else ("Advert failed: %s" % err)
@@ -824,7 +856,7 @@ class MeshCoreHome(Activity):
         lbl = lv.label(tab)
         lbl.set_long_mode(lv.label.LONG_MODE.WRAP)
         lbl.set_width(lv.pct(100))
-        lbl.set_style_text_font(lv.font_montserrat_12, lv.PART.MAIN)
+        lbl.set_style_text_font(lv.font_montserrat_14, lv.PART.MAIN)
         if supported:
             lbl.set_text("Badge firmware: %s" % fmt(version))
         else:
@@ -1048,17 +1080,22 @@ class MeshCoreHome(Activity):
 
         On a busy mesh an advert arrives every few seconds, and with a hundred discovered nodes
         a rebuild of the list is real work. Events that arrive inside the delay fold into it."""
+        # the scope widens: a node event and then a message within the delay need "all"
+        pending = getattr(self, "_refresh_what", None)
+        self._refresh_what = what if pending in (None, what) else "all"
         if self._refresh_timer is not None:
             return
         try:
-            self._refresh_timer = lv.timer_create(lambda t: self._refresh_now(what), 700, None)
+            self._refresh_timer = lv.timer_create(lambda t: self._refresh_now(), 700, None)
             self._refresh_timer.set_repeat_count(1)
         except Exception as e:
             print("MeshCoreHome: refresh timer failed:", repr(e))
-            self._refresh_now(what)
+            self._refresh_now()
 
-    def _refresh_now(self, what):
+    def _refresh_now(self, what=None):
         self._refresh_timer = None
+        what = what or getattr(self, "_refresh_what", None) or "all"
+        self._refresh_what = None
         if what == "contacts":
             self._refresh_contacts()
         else:
@@ -1079,6 +1116,9 @@ class MeshCoreHome(Activity):
             ui(self._refresh_radio)
         elif event == "service":
             ui(lambda: self._sync_service_button(data))
+        elif event == "contacts_full":
+            ui(lambda: notice("The contact list is full (%d). New nodes are not added: remove "
+                              "a contact, or raise the limit in Messaging settings." % data))
 
 
 # --------------------------------------------------------------------------- #
@@ -1183,7 +1223,7 @@ class PhoneAppActivity(Activity):
                    "type the PIN when the phone asks. The badge stays a normal node: its "
                    "contacts, channels and messages are what the app shows. Bluetooth "
                    "takes most of the badge's fast memory, so leave it off when you do not "
-                   "use it.", lv.font_montserrat_12)
+                   "use it.", lv.font_montserrat_14)
         self.setContentView(col)
 
     def onResume(self, screen):
@@ -1248,7 +1288,7 @@ class PacketLogActivity(Activity):
         col.set_style_pad_all(6, 0)
         col.set_style_pad_gap(4, 0)
         self.head = label(col, "Packet log", lv.font_montserrat_16)
-        self.text = label(col, "", lv.font_montserrat_12)
+        self.text = label(col, "", lv.font_montserrat_14)
         self.setContentView(col)
 
     def onResume(self, screen):
@@ -1505,6 +1545,9 @@ def message_items():
         {"title": "Messages kept", "name": "max_messages", "ui": "slider", "min": 20, "max": 500,
          "help": "per chat",
          "note": "Older messages are dropped when a chat grows beyond this."},
+        {"title": "Contacts", "name": "max_contacts", "ui": "slider", "min": 10, "max": 300,
+         "help": "at most",
+         "note": "A full list takes no new contacts (also not automatically): remove one first."},
     ]
 
 
@@ -2088,7 +2131,7 @@ class PositionActivity(Activity):
         self.setContentView(screen)
 
     def _field(self, parent, lbl, value, placeholder):
-        label(parent, lbl, lv.font_montserrat_12)
+        label(parent, lbl, lv.font_montserrat_14)
         ta = lv.textarea(parent)
         ta.set_one_line(True)
         ta.set_width(lv.pct(100))
@@ -2100,10 +2143,15 @@ class PositionActivity(Activity):
 
     def _save(self):
         m = MeshCoreManager.get_instance()
-        ok1, e1 = m.set_setting("lat", self.lat_ta.get_text())
-        ok2, e2 = m.set_setting("lon", self.lon_ta.get_text())
-        notice("Position saved. Advertise now shares it." if ok1 and ok2
-               else (e1 or e2 or "Could not save"))
+        lat, lon = self.lat_ta.get_text(), self.lon_ta.get_text()
+        # both checked before either is saved: a new latitude next to the old longitude
+        # would go out in the next advert as a wrong position
+        err = m.check_setting("lat", lat) or m.check_setting("lon", lon)
+        if not err:
+            ok1, e1 = m.set_setting("lat", lat)
+            ok2, e2 = m.set_setting("lon", lon)
+            err = None if ok1 and ok2 else (e1 or e2 or "Could not save")
+        notice(err or "Position saved. Advertise now shares it.")
 
     def _sd(self, what):
         m = MeshCoreManager.get_instance()
@@ -2179,7 +2227,7 @@ class AddChannelActivity(Activity):
         self.setContentView(screen)
 
     def _field(self, parent, lbl, placeholder):
-        label(parent, lbl, lv.font_montserrat_12)
+        label(parent, lbl, lv.font_montserrat_14)
         ta = lv.textarea(parent)
         ta.set_one_line(True)
         ta.set_width(lv.pct(100))
@@ -2254,7 +2302,7 @@ class ShareQRActivity(Activity):
         qr.set_style_border_width(6, 0)
         qr.update(uri, len(uri))
 
-        lbl = label(screen, note, lv.font_montserrat_12)
+        lbl = label(screen, note, lv.font_montserrat_14)
         lbl.set_style_text_align(lv.TEXT_ALIGN.CENTER, lv.PART.MAIN)
 
         self.setContentView(screen)

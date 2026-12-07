@@ -110,7 +110,8 @@ def label(parent, text, font=None, color=None, width=100, wrap=True):
 
 
 def hint(parent, text, font=None):
-    return label(parent, text, font or lv.font_montserrat_12, GREY)
+    """Grey small print, at the 14 px minimum of NF-7."""
+    return label(parent, text, font or lv.font_montserrat_14, GREY)
 
 
 def button(parent, text, cb=None, grow=0, color=None, font=None, width=None):

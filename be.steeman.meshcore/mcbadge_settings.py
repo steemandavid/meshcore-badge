@@ -20,6 +20,7 @@ DEFAULTS = {
     "dm_attempts": (int, 4),
     "retry_after_s": (int, 15),
     "max_messages": (int, 200),
+    "max_contacts": (int, 100),       # F-DT-3; the phone app is told this number too
     # 0 = off; otherwise hours between automatic flood adverts
     "auto_advert_h": (int, 0),
     # a message that arrives while the app is not in front lights the LEDs in a colour per kind
@@ -64,6 +65,7 @@ _RANGES = {
     "dm_attempts": (1, 4),
     "retry_after_s": (5, 120),
     "max_messages": (20, 500),
+    "max_contacts": (10, 300),
     "auto_advert_h": (0, 24 * 30),
     "tx_power": (0, 22),
     "retention_d": (0, 365),
@@ -98,6 +100,16 @@ class Settings:
             # interrupted write or an older app version can leave in any state.
             return default
 
+    def check(self, name, value):
+        """The reason a value cannot be stored, or None: validation without saving."""
+        if name not in DEFAULTS:
+            return "unknown setting"
+        try:
+            self._clean(name, value, None)
+        except Exception as e:
+            return str(e) or "invalid value"
+        return None
+
     def set(self, name, value):
         """Validate and store a setting. Returns (ok, error_or_None)."""
         if name not in DEFAULTS:
@@ -105,7 +117,7 @@ class Settings:
         typ, default = DEFAULTS[name]
         try:
             cleaned = self._clean(name, value, None)
-        except ValueError as e:
+        except Exception as e:       # also a value of the wrong type from an imported file
             return (False, str(e) or "invalid value")
         if self._lock is not None:
             self._lock.acquire()
@@ -182,7 +194,7 @@ class Settings:
         if name == "blocked_senders":
             return clean_names(value, default)
         if name in ("lat", "lon"):
-            text = (value or "").strip().replace(",", ".")
+            text = ("" if value is None else str(value)).strip().replace(",", ".")
             if text == "":
                 return ""
             try:

@@ -412,6 +412,10 @@ class MeshCoreManager:
 
     RADIO_SETTINGS = ("preset", "custom_radio", "tx_power")   # changing one re-tunes the radio
 
+    def check_setting(self, name, value):
+        """The reason a value would be refused, or None (nothing is saved)."""
+        return self._settings.check(name, value)
+
     def set_setting(self, name, value):
         """Validate and store a setting. Returns (ok, err). A radio setting is applied live."""
         ok, err = self._settings.set(name, value)
@@ -888,8 +892,10 @@ class MeshCoreManager:
             return (False, str(e))
 
     # --- advertising -------------------------------------------------------- #
-    def advertise(self):
-        """Build, Ed25519-sign, and flood a self-advert so peers learn our identity/name.
+    def advertise(self, flood=True):
+        """Build, Ed25519-sign, and send a self-advert so peers learn our identity/name: flooded
+        through the repeaters, or zero-hop (only the nodes that hear the badge itself: the
+        firmware's sendZeroHop, a direct packet with an empty path).
 
         Requires an identity.  Signing is slow (~2s) but done before touching the radio,
         so RX stays up during it.  Returns (ok, err).
@@ -915,15 +921,18 @@ class MeshCoreManager:
             return (True, None)
         if self._radio is None:
             return (False, "radio not ready")
-        pkt = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_ADVERT),
+        route = ROUTE_TYPE_FLOOD if flood else ROUTE_TYPE_DIRECT
+        pkt = MeshCorePacket(make_header(route, PAYLOAD_TYPE_ADVERT),
                              encode_path_len(0), b"", payload)
         try:
             self._remember(pkt.packet_hash())  # ignore the repeater's echo of our advert
         except Exception:
             pass
         self._enqueue_tx(pkt.to_bytes())   # the worker flushes it in the next RX gap
-        self._last_advert_ms = self._now_ms()
-        print("MeshCore: advert queued (id 0x%02x, name '%s')" % (pub[0], self.nickname()))
+        if flood:
+            self._last_advert_ms = self._now_ms()
+        print("MeshCore: %s advert queued (id 0x%02x, name '%s')"
+              % ("flood" if flood else "zero-hop", pub[0], self.nickname()))
         return (True, None)
 
     def _maybe_auto_advert(self):
@@ -953,9 +962,9 @@ class MeshCoreManager:
         finally:
             self._advert_thread_running = False
 
-    # NOTE: advertising is manual only (the "Advertise now" button). There is no periodic
-    # auto-advert -- the background worker stays focused on receiving. Sending an advert
-    # briefly takes the radio off RX (sign + TX), so we only do it on explicit request.
+    # Adverts go out on request ("Advertise now", flood or zero-hop, or the phone app) and,
+    # when auto_advert_h is set, by _maybe_auto_advert (never more often than every 3 h, NF-6).
+    # Signing runs in its own thread, so the worker keeps receiving meanwhile.
 
     # --- channel management ------------------------------------------------- #
     def _load_channels(self):
@@ -2702,6 +2711,13 @@ class MeshCoreManager:
             return (False, "invalid public key")
         if pubkey_hex in self._contacts:
             return (True, None)  # already a contact
+        limit = self.get_setting("max_contacts")
+        if len(self._contacts) >= limit:
+            if not getattr(self, "_full_noted", False):
+                self._full_noted = True          # F-CT-6: say it once, not for every advert
+                self._notify("contacts_full", limit)
+            return (False, "the contact list is full (%d): remove one first" % limit)
+        self._full_noted = False
         node = self._nodes.get(pubkey_hex, {})
         if not node_type or node_type == ADV_TYPE_CHAT:
             node_type = node.get("type", ADV_TYPE_CHAT)   # the type it advertised, if any

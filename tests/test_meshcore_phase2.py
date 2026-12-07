@@ -270,6 +270,22 @@ def test_imported_channel_options_are_checked():
     print("imported channel options are checked: ok")
 
 
+
+def test_contact_limit():
+    m = _fresh(unset_clock=False)
+    events = []
+    m.add_subscriber(lambda ev, data: events.append(ev))
+    _assert(m.set_setting("max_contacts", 10)[0])
+    for i in range(10):
+        _assert(m.add_contact("%064x" % (i + 1), "c%d" % i)[0])
+    ok, err = m.add_contact("%064x" % 99, "one too many")
+    _assert(not ok and "full" in err, err)
+    m.add_contact("%064x" % 98, "and another")
+    _assert(events.count("contacts_full") == 1, "said once, not for every advert")
+    _assert(m.add_contact("%064x" % 1, "already one")[0], "an existing contact is fine")
+    print("contact limit: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

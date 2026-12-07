@@ -46,6 +46,10 @@ class ChatActivity(Activity):
         self._scroll_pending = False
         self._sub = None
         self._rows = []             # the message buttons on screen
+        self._row_msgs = []         # the message dict of each row (same order)
+        self._row_lbls = []         # the label of each row, and the text it shows
+        self._row_days = []         # the date line made just before a row, or None
+        self._hidden_lbl = None     # "(the oldest N messages are not shown)"
         self._shown_n = -1          # how many messages those rows were built from
         self._last_day = None
         self._divider = None        # the "new" line, while there is one
@@ -141,15 +145,16 @@ class ChatActivity(Activity):
         lbl.set_text(text)
         lbl.set_width(lv.pct(100))
         lbl.set_style_text_align(lv.TEXT_ALIGN.CENTER, 0)
-        lbl.set_style_text_font(lv.font_montserrat_12, 0)
+        lbl.set_style_text_font(lv.font_montserrat_14, 0)
         lbl.set_style_text_color(lv.color_hex(GREY), 0)
         return lbl
 
     def _msg_row(self, m, today):
         day = mcbadge_clock.format_day(m.get("ts"), today)
+        day_lbl = None
         if day and day != self._last_day:
             self._last_day = day
-            self._line_row("---- %s ----" % day)
+            day_lbl = self._line_row("---- %s ----" % day)
         btn = bare(lv.button(self.msg_area))
         btn.set_width(lv.pct(100))
         btn.set_style_pad_all(4, 0)
@@ -157,24 +162,75 @@ class ChatActivity(Activity):
         # Explicit colours: the theme's button text is white, which vanished on these rows.
         mine = not m.get("incoming")
         btn.set_style_bg_color(lv.color_hex(0xE4EEF7 if mine else 0xF2F2F2), 0)
-        lbl = label(btn, self._line(m), narrow_font(), 0x1F4E79 if mine else 0x202020, 100)
+        text = self._line(m)
+        lbl = label(btn, text, narrow_font(), 0x1F4E79 if mine else 0x202020, 100)
         focusable(btn)
         btn.add_event_cb(lambda e, mm=m: self._details(mm), lv.EVENT.CLICKED, None)
         self._rows.append(btn)
+        self._row_msgs.append(m)
+        self._row_lbls.append([lbl, text])
+        self._row_days.append(day_lbl)
+
+    def _update_rows(self, msgs):
+        """Same messages as on screen (an ack, an echo, a resend): change the texts in place.
+        A rebuild would cost all rows, and the focus of a joystick user with them (NF-7).
+        False when the rows do not match the messages any more."""
+        start = len(msgs) - len(self._row_msgs)
+        if start < 0:
+            return False
+        for i, m in enumerate(self._row_msgs):
+            if msgs[start + i] is not m:
+                return False
+        for m, entry in zip(self._row_msgs, self._row_lbls):
+            text = self._line(m)
+            if text != entry[1]:
+                entry[0].set_text(text)
+                entry[1] = text
+        return True
+
+    def _drop_oldest_row(self, hidden):
+        """Past MAX_ROWS: the oldest row goes, so a new message is an append, not a rebuild."""
+        btn = self._rows.pop(0)
+        self._row_msgs.pop(0)
+        self._row_lbls.pop(0)
+        day = self._row_days.pop(0)
+        btn.delete()
+        if day is not None and self._row_days and self._row_days[0] is not None:
+            day.delete()        # the next row starts a new day of its own: no orphan line
+        elif day is not None:
+            self._row_days[0] = day if self._row_days else None
+        if self._hidden_lbl is not None:
+            self._hidden_lbl.set_text("(the oldest %d messages are not shown)" % hidden)
 
     def _draw(self, msgs, scroll):
         n = len(msgs)
-        append = (self._rows and n == self._shown_n + 1 and n <= self.MAX_ROWS
-                  and not (self._read_count == n - 1 and 0 < self._read_count))
+        if self._rows and n == self._shown_n and not scroll and self._update_rows(msgs):
+            return                                   # only a status changed: in place
+        append = (self._rows and n == self._shown_n + 1
+                  and not (self._read_count == n - 1 and 0 < self._read_count)
+                  and (n <= self.MAX_ROWS or self._hidden_lbl is not None)
+                  and self._update_rows(msgs[:-1]))
+        # A chat at its stored limit: the oldest message left as the new one came, so the
+        # count is the same. Still an append when the rest is what is on screen.
+        shifted = (not append and self._rows and n == self._shown_n and n >= 2
+                   and self._hidden_lbl is not None and msgs[-2] is self._row_msgs[-1]
+                   and self._update_rows(msgs[:-1]))
+        if shifted:
+            append = True
+            self._drop_oldest_row(n - len(self._rows))
+        elif append and n > self.MAX_ROWS:
+            self._drop_oldest_row(n - self.MAX_ROWS)
         if not append:
             self.msg_area.clean()
             self._rows = []
+            self._row_msgs, self._row_lbls, self._row_days = [], [], []
+            self._hidden_lbl = None
             self._last_day = None
             self._divider = None
             today = MeshCoreManager.get_instance().now_s()
             start = max(0, n - self.MAX_ROWS)
             if start:
-                self._line_row("(the oldest %d messages are not shown)" % start)
+                self._hidden_lbl = self._line_row("(the oldest %d messages are not shown)" % start)
             for i in range(start, n):
                 if i == self._read_count and 0 < i < n:
                     self._divider = self._line_row("---------- new ----------")

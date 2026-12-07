@@ -243,6 +243,76 @@ def check_undefined_names(appdir):
     return errors
 
 
+# --- self.method() calls that no class provides -------------------------------- #
+# The methods of MicroPythonOS 0.23.1's mpos.app.activity.Activity and Service (from the OS
+# source). A call to self.<name>() that neither the class, its bases in the same module, nor
+# these define fails only when that line runs: the review of 2026-12-07 found one
+# (self._close_mbox) on a path no test badge ever takes.
+_OS_BASES = {
+    "Activity": {"onCreate", "onStart", "onResume", "onPause", "onBackPressed", "onStop",
+                 "onDestroy", "setContentView", "startActivity", "startActivityForResult",
+                 "initError", "getIntent", "setResult", "finish", "has_foreground",
+                 "if_foreground", "update_ui_threadsafe_if_foreground"},
+    "Service": {"onCreate", "onStart", "onStartCommand", "onDestroy", "onBind", "stopSelf"},
+    "object": set(),
+}
+
+
+def _class_members(cls):
+    names = set()
+    for node in ast.walk(cls):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) \
+                and isinstance(node.value, ast.Name) and node.value.id == "self":
+            names.add(node.attr)
+    for stmt in cls.body:
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    names.add(t.id)
+    return names
+
+
+def check_self_calls(appdir):
+    errors = 0
+    for name in sorted(os.listdir(appdir)):
+        if not name.endswith(".py"):
+            continue
+        path = os.path.join(appdir, name)
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), path)
+        classes = {c.name: c for c in tree.body if isinstance(c, ast.ClassDef)}
+
+        def members(cls, seen=()):
+            known = _class_members(cls)
+            for base in cls.bases:
+                bname = base.id if isinstance(base, ast.Name) else None
+                if bname in classes and bname not in seen:
+                    sub = members(classes[bname], seen + (bname,))
+                    if sub is None:
+                        return None
+                    known |= sub
+                elif bname in _OS_BASES:
+                    known |= _OS_BASES[bname]
+                else:
+                    return None            # a base we cannot see into: no verdict
+            return known
+
+        for cls in classes.values():
+            known = members(cls)
+            if known is None:
+                continue
+            for node in ast.walk(cls):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"
+                        and node.func.attr not in known):
+                    errors += fail("%s:%d: %s calls self.%s(), which %s does not define"
+                                   % (path, node.lineno, cls.name, node.func.attr, cls.name))
+    print("checked self.method() calls against their classes")
+    return errors
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     slug = None
@@ -300,6 +370,7 @@ def main():
 
     errors += check_micropython(appdir)
     errors += check_undefined_names(appdir)
+    errors += check_self_calls(appdir)
 
     # 4. the icon (BadgeHub renders it, the launcher shows it)
     icon = os.path.join(appdir, "icon_64x64.png")
