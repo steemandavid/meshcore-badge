@@ -84,6 +84,34 @@ def test_day_lines():
     print("day lines: ok")
 
 
+def test_micropython_counts_from_2000():
+    """On the badge time.time() is seconds since 2000 also when the clock is right (seen on
+    2026-12-07: 849942512 with localtime 2026-12-07 07:08:32), and localtime() wants the same."""
+    real_time, real_localtime, real_gmtime = time.time, time.localtime, time.gmtime
+    unix = 1796627312                                   # 2026-12-07 07:08:32 UTC
+    try:
+        mc._epoch_offset = None
+        time.gmtime = lambda *a: (2000, 1, 1, 0, 0, 0, 5, 1, 0) if a == (0,) else real_gmtime(*a)
+        time.time = lambda: unix - mc.UNIX_AT_2000
+        time.localtime = lambda t=None: real_gmtime((unix - mc.UNIX_AT_2000 if t is None else t)
+                                                    + mc.UNIX_AT_2000)
+        _assert(mc.epoch_offset() == mc.UNIX_AT_2000)
+        _assert(mc.wall_s() == unix and mc.is_real(mc.wall_s()))
+        _assert(mc.local(unix)[:6] == (2026, 12, 7, 7, 8, 32), mc.local(unix))
+        _assert(mc.day_number(unix) == 20261207)
+        _assert(mc.format_day(unix) == "Today" and mc.format_day(unix - 86400) == "Yesterday")
+        c = mc.Clock()
+        _assert(c.now(mc.wall_s(), 100) == unix, "a synced clock counts, also from 2000")
+        # a badge that does not know the time: about 2000-01-01 plus its uptime
+        time.time = lambda: 3600
+        _assert(not mc.is_real(mc.wall_s()) and c.now(mc.wall_s(), 100) is None)
+    finally:
+        time.time, time.localtime, time.gmtime = real_time, real_localtime, real_gmtime
+        mc._epoch_offset = None
+    _assert(mc.epoch_offset() == 0)
+    print("MicroPython's epoch of 2000: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

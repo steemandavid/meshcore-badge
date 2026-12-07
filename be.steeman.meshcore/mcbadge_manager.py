@@ -44,7 +44,7 @@ import mcbadge_version  # noqa: F401
 import mcbadge_settings  # noqa: F401
 import mcbadge_presets   # noqa: F401
 import mcbadge_store     # noqa: F401
-import mcbadge_clock    # noqa: F401
+import mcbadge_clock
 import mcbadge_req      # noqa: F401
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
@@ -803,7 +803,7 @@ class MeshCoreManager:
         if pub is None:
             return (False, "no identity -- generate one first")
         try:
-            ts = self.now_s() or int(time.time())
+            ts = self.now_s() or mcbadge_clock.wall_s()
             pos = self.position()
             app_data = build_advert_appdata(ADV_TYPE_CHAT, self.nickname(),
                                             lat=pos[0] if pos else None,
@@ -2198,7 +2198,7 @@ class MeshCoreManager:
         try:
             import binascii
             import time
-            ts = self.now_s() or int(time.time())
+            ts = self.now_s() or mcbadge_clock.wall_s()
             dst_hash = binascii.unhexlify(pubkey_hex.encode())[0]
         except Exception as e:
             print("MeshCore: dm encode error:", repr(e))
@@ -2516,7 +2516,7 @@ class MeshCoreManager:
         text = text.strip()
         try:
             import time
-            ts = self.now_s() or int(time.time())
+            ts = self.now_s() or mcbadge_clock.wall_s()
         except Exception:
             ts = 0
         # reflect our own message locally right away (the actual TX happens shortly)
@@ -2644,9 +2644,9 @@ class MeshCoreManager:
 
     @staticmethod
     def _wall_s():
-        """What time.time() says: the real time once the OS synced it, else an uptime."""
-        import time
-        return int(time.time())
+        """The platform clock in Unix seconds: the real time once the OS synced it, else a time
+        in 2000 (an uptime)."""
+        return mcbadge_clock.wall_s()
 
     def _learn_clock(self, advert_ts):
         try:
@@ -2658,14 +2658,13 @@ class MeshCoreManager:
 
     def in_quiet_hours(self):
         """True between quiet_start and quiet_end (the setting; equal = off). Needs the time."""
-        import time
         try:
             now = self.now_s()
             if now is None:
                 return False
             return mcbadge_settings.in_quiet_hours(self.get_setting("quiet_start"),
                                                     self.get_setting("quiet_end"),
-                                                    time.localtime(now)[3])
+                                                    mcbadge_clock.local(now)[3])
         except Exception:
             return False
 
@@ -3008,8 +3007,8 @@ class MeshCoreManager:
     def _next_ts(self, entry):
         """A timestamp for a packet to this server: the real time when we know it, and always
         higher than the last one we sent it, also across a reboot. The server silently drops a
-        login with a timestamp it has seen before, and right after a boot, before the clock is
-        known, time.time() counts from 2000: far below what we sent while the time was known."""
+        login with a timestamp it has seen before, and before the time is known our clock is
+        somewhere in 2000: far below what we sent while it was known."""
         import time
         floor = entry.get("last_ts") or 0
         if not floor:
@@ -3017,7 +3016,7 @@ class MeshCoreManager:
                 floor = int(self._get_dict("server_ts").get(entry["pubkey"]) or 0)
             except Exception:
                 floor = 0
-        ts = max(self.now_s() or int(time.time()), floor + 1)
+        ts = max(self.now_s() or mcbadge_clock.wall_s(), floor + 1)
         entry["last_ts"] = ts
         self._put_dict_item("server_ts", entry["pubkey"], ts)
         return ts

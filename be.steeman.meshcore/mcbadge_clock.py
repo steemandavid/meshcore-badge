@@ -1,7 +1,9 @@
 """What time is it on a badge that has no clock of its own?
 
 A badge without WiFi starts at 2000-01-01 and counts from there, so time.time() is only an
-uptime. Message times, date lines, retention and quiet hours all need the real time. Nodes that
+uptime. And MicroPython on the ESP32 counts its epoch from 2000, also when the clock is right:
+time.time() is then 946684800 below the Unix time the mesh uses, and time.localtime() wants
+seconds since 2000 as well. wall_s() and local() are the only places that cross that line. Message times, date lines, retention and quiet hours all need the real time. Nodes that
 do have it (repeaters with GPS or NTP, phones) put a real timestamp in every advert; from two
 independent adverts that agree, the offset between uptime and real time follows.
 
@@ -16,6 +18,36 @@ AGREE_NEEDED = 2
 MAX_OFFSET_AGE_S = 3 * 24 * 3600    # an offset is trusted for this long without a new advert
 
 
+UNIX_AT_2000 = 946684800      # 2000-01-01 in Unix seconds: a whole number of days
+_epoch_offset = None
+
+
+def epoch_offset():
+    """What to add to time.time() to get Unix seconds: 946684800 where the platform's epoch is
+    2000 (MicroPython on the ESP32), 0 where it is 1970 (the desktop)."""
+    global _epoch_offset
+    if _epoch_offset is None:
+        import time
+        try:
+            _epoch_offset = UNIX_AT_2000 if time.gmtime(0)[0] == 2000 else 0
+        except Exception:
+            _epoch_offset = 0
+    return _epoch_offset
+
+
+def wall_s():
+    """The platform's clock in Unix seconds: the real time once the OS knows it (WiFi, NTP),
+    otherwise somewhere in 2000 (not is_real)."""
+    import time
+    return int(time.time()) + epoch_offset()
+
+
+def local(epoch):
+    """time.localtime() of a Unix timestamp, on any platform."""
+    import time
+    return time.localtime(int(epoch) - epoch_offset())
+
+
 def is_real(epoch):
     """True when a timestamp is a wall-clock time and not an uptime or garbage."""
     try:
@@ -28,8 +60,7 @@ def format_time(epoch, with_seconds=False):
     """"05:04" or "" when the time is not real. Uses the OS's localtime (its time zone)."""
     if not is_real(epoch):
         return ""
-    import time
-    t = time.localtime(epoch)
+    t = local(epoch)
     if with_seconds:
         return "%02d:%02d:%02d" % (t[3], t[4], t[5])
     return "%02d:%02d" % (t[3], t[4])
@@ -39,8 +70,7 @@ def day_number(epoch):
     """The local day of a real timestamp, or None."""
     if not is_real(epoch):
         return None
-    import time
-    t = time.localtime(epoch)
+    t = local(epoch)
     return t[0] * 10000 + t[1] * 100 + t[2]
 
 
@@ -48,11 +78,10 @@ def format_day(epoch, today=None):
     """"Today", "Yesterday" or a date, for the date lines between messages."""
     if not is_real(epoch):
         return ""
-    import time
-    t = time.localtime(epoch)
+    t = local(epoch)
     if today is None:
-        today = time.time()
-    d = time.localtime(today)
+        today = wall_s()
+    d = local(today)
     if (t[0], t[1], t[2]) == (d[0], d[1], d[2]):
         return "Today"
     if (t[0], t[1], t[2]) == (d[0], d[1], d[2] - 1) or _days_between(t, d) == 1:
@@ -72,7 +101,7 @@ def _days_between(a, b):
 class Clock:
     """The real time, once it is known from adverts (or once the OS has synced the clock).
 
-    wall is what time.time() returns on the badge; uptime_s is time.ticks_ms() / 1000.
+    wall is wall_s(): the platform's clock in Unix seconds; uptime_s is time.ticks_ms() / 1000.
     """
 
     def __init__(self):
