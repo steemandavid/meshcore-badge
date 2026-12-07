@@ -48,7 +48,8 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
 - **Channels your way** — rename a private channel, mute it, keep its messages for N days, sort
   by name; block a sender.
 - **Flood scope** — send floods inside a region (transport codes), as current MeshCore apps do;
-  off by default. Message details show the repeaters a message came through, by name where known.
+  off by default; a channel can have its own (channel menu, Flood scope). Message details show
+  the repeaters a message came through, by name where known.
 - **Quiet hours** — no buzzer between two hours of the day. Times on screen and quiet hours follow
   the time zone chosen in the MicroPythonOS settings (Settings, Timezone).
 - **Automatic contacts** — a chat node heard within N hops becomes a contact by itself.

@@ -84,6 +84,32 @@ def test_manager_scopes_what_it_sends():
     print("manager scopes what it sends: ok")
 
 
+def test_scope_per_channel():
+    from mcbadge_manager import MeshCoreManager as M
+    M._instance = None
+    m = M.get_instance()
+    _assert(m.add_channel("scoped", "")[0] and m.add_channel("plain", "")[0])
+
+    def sent(channel):
+        m._tx_queue = []
+        _assert(m.send_group_text(channel, "hi"))
+        return MeshCorePacket.parse(m._tx_queue[-1][0])
+    _assert(m.channel_scope("#scoped") == "")
+    _assert(m.set_channel_scope("#scoped", "#nl") == (True, None) and m.channel_scope("#scoped") == "nl")
+    _assert(m.set_channel_scope("#plain", "-") == (True, None))
+    _assert(m.set_channel_scope("#plain", "two words")[0] is False)
+    _assert(sc.matches(sent("#scoped"), sc.region_key("nl")), "its own region, general setting off")
+    _assert(sent("#plain").route_type == ROUTE_TYPE_FLOOD)
+    _assert(sent("Public").route_type == ROUTE_TYPE_FLOOD, "no general scope")
+    _assert(m.set_setting("flood_scope", "be")[0])
+    _assert(sc.matches(sent("Public"), sc.region_key("be")), "follows the general setting")
+    _assert(sc.matches(sent("#scoped"), sc.region_key("nl")), "its own beats the general one")
+    _assert(sent("#plain").route_type == ROUTE_TYPE_FLOOD, "- stays unscoped")
+    _assert(m.set_channel_scope("#scoped", "")[0])
+    _assert(sc.matches(sent("#scoped"), sc.region_key("be")))
+    print("scope per channel: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

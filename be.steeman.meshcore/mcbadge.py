@@ -449,6 +449,7 @@ class MeshCoreHome(Activity):
                 kind = m.channel_kind(name)
                 self._row(("channel", name), self.channels_list, name,
                           lambda n=name: self._open_chat(n, "channel"),
+                          on_long=lambda n=name: self._channel_menu(n),
                           sub={"public": "the public channel, everyone has it",
                                "hashtag": "public #channel: anyone who knows the name can join",
                                "private": "private: only with the key"}[kind],
@@ -897,27 +898,35 @@ class MeshCoreHome(Activity):
         elif tab == 1:
             self._discovered_menu()
         elif tab == 2 and key and key[0] == "channel":
-            name = key[1]
-            items = [("Share", lambda: self._share_channel(name)),
-                     ("Mark read", lambda: m.clear_unread(name)),
-                     ("Mute" if not m.is_muted(name) else "Unmute",
-                      lambda: m.set_muted(name, not m.is_muted(name))),
-                     ("Keep (days)", lambda: self._channel_retention(name))]
-            if m.channel_kind(name) == "private":
-                items.insert(1, ("Rename", lambda: self._rename_channel(name)))
-            if name != "Public":
-                items.append(("Delete", lambda: self._ask_delete_channel(name)))
-            menu(name, items)
+            self._channel_menu(key[1])
         else:
-            # Nothing of ours to offer: the system drawer after all. It may only be asked while
-            # the gating is off, because toggle_drawer() itself calls this method back when the
-            # gating is on (which recursed until the stack ran out).
-            InputManager.set_drawer_open_disabled(False)
-            try:
-                from mpos.ui import topmenu
-                topmenu.toggle_drawer()
-            finally:
-                InputManager.set_drawer_open_disabled(True, cb=self._on_menu)
+            self._system_drawer()
+
+    def _channel_menu(self, name):
+        """MENU on a channel, or a long press on it."""
+        m = MeshCoreManager.get_instance()
+        items = [("Share", lambda: self._share_channel(name)),
+                 ("Mark read", lambda: m.clear_unread(name)),
+                 ("Mute" if not m.is_muted(name) else "Unmute",
+                  lambda: m.set_muted(name, not m.is_muted(name))),
+                 ("Keep (days)", lambda: self._channel_retention(name)),
+                 ("Flood scope", lambda: self._channel_scope(name))]
+        if m.channel_kind(name) == "private":
+            items.insert(1, ("Rename", lambda: self._rename_channel(name)))
+        if name != "Public":
+            items.append(("Delete", lambda: self._ask_delete_channel(name)))
+        menu(name, items)
+
+    def _system_drawer(self):
+        # Nothing of ours to offer: the system drawer after all. It may only be asked while
+        # the gating is off, because toggle_drawer() itself calls this method back when the
+        # gating is on (which recursed until the stack ran out).
+        InputManager.set_drawer_open_disabled(False)
+        try:
+            from mpos.ui import topmenu
+            topmenu.toggle_drawer()
+        finally:
+            InputManager.set_drawer_open_disabled(True, cb=self._on_menu)
 
     def _contact_menu(self, pub):
         """MENU on a contact, or a long press on it."""
@@ -949,6 +958,26 @@ class MeshCoreHome(Activity):
                 notice(err)
         self.startActivityForResult(Intent(activity_class=InputActivity,
                                            extras={"setting": setting, "value": name}), _on_result)
+
+    def _channel_scope(self, name):
+        m = MeshCoreManager.get_instance()
+        general = m.get_setting("flood_scope") or "off"
+        setting = {"key": "scope", "title": name + ": flood scope", "ui": "textarea",
+                   "placeholder": "empty = general setting (%s)" % general,
+                   "note": "The region this channel's messages are flooded in, like be. Empty "
+                           "follows the general setting (now: %s); - sends this channel "
+                           "unscoped. Repeaters that do not know the region drop the "
+                           "message." % general}
+
+        def _on_result(result, n=name):
+            if not result or not result.get("result_code"):
+                return
+            ok, err = m.set_channel_scope(n, result.get("data", {}).get("value"))
+            if not ok:
+                notice(err)
+        self.startActivityForResult(Intent(activity_class=InputActivity,
+                                           extras={"setting": setting, "value": m.channel_scope(name)}),
+                                    _on_result)
 
     def _channel_retention(self, name):
         m = MeshCoreManager.get_instance()

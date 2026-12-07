@@ -1382,7 +1382,7 @@ class MeshCoreManager:
         except Exception:
             return False
 
-    def _enqueue_tx(self, raw):
+    def _enqueue_tx(self, raw, scope=None):
         """Queue an outgoing packet; the worker transmits it in the next RX gap. All TX flows
         through here so the worker thread is the SOLE owner of the radio (no cross-thread SPI).
 
@@ -1390,20 +1390,41 @@ class MeshCoreManager:
         at once: the node it answers is still coming back from its own transmit."""
         span = TX_DELAY_MAX_MS - TX_DELAY_MIN_MS
         delay = TX_DELAY_MIN_MS + (self._rand_byte() * span) // 255
-        raw = mcbadge_scope.scope_raw(bytes(raw), self._scope_key())
+        raw = mcbadge_scope.scope_raw(bytes(raw), self._scope_key(scope))
         self._tx_queue.append((raw, self._now_ms() + delay))
 
-    def _scope_key(self):
-        """The transport key of the flood_scope setting, or None (unscoped). Cached per name."""
-        name = self.get_setting("flood_scope") or ""
-        cached = getattr(self, "_scope_cache", None)
-        if cached is None or cached[0] != name:
+    def _scope_key(self, scope=None):
+        """The transport key to send a flood with, or None (unscoped). scope: a channel's own
+        scope (see channel_scope), "-" for none, or None/"" for the flood_scope setting.
+        Cached per name: the key is a SHA-256."""
+        if scope == "-":
+            return None
+        name = scope or self.get_setting("flood_scope") or ""
+        cache = getattr(self, "_scope_cache", None)
+        if not isinstance(cache, dict):
+            cache = self._scope_cache = {}
+        if name not in cache:
             try:
-                cached = (name, mcbadge_scope.region_key(name))
+                cache[name] = mcbadge_scope.region_key(name)
             except ValueError:
-                cached = (name, None)
-            self._scope_cache = cached
-        return cached[1]
+                cache[name] = None
+        return cache[name]
+
+    def channel_scope(self, name):
+        """A channel's own flood scope (F-CH-7): "" = the general setting, "-" = unscoped,
+        else a region name."""
+        return self.get_channel_opt(name, "scope", "") or ""
+
+    def set_channel_scope(self, name, value):
+        """Returns (ok, err)."""
+        value = (value or "").strip()
+        if value != "-":
+            try:
+                value = mcbadge_scope.clean_region(value)
+            except ValueError as e:
+                return (False, str(e))
+        self.set_channel_opt(name, "scope", value)
+        return (True, None)
 
     def _quiet_display(self):
         """Stop screen refreshes from starting (see DISPLAY_SETTLE_MS). Returns True when the
@@ -2628,7 +2649,8 @@ class MeshCoreManager:
             while len(own) >= self.MAX_OWN_ECHO:
                 own.pop(next(iter(own)))
             own[rec["hash"]] = (rec["channel"], rec["msg"], set())
-        self._enqueue_tx(pkt.to_bytes())   # worker transmits in the next RX gap
+        # worker transmits in the next RX gap, with the channel's own scope if it has one
+        self._enqueue_tx(pkt.to_bytes(), scope=self.channel_scope(rec["channel"]))
         rec["sent_ms"] = self._now_ms()
 
     def _time_on_air_ms(self, payload_len):
