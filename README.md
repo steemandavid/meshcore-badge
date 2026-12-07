@@ -8,7 +8,13 @@ back upstream as pull requests. Maintained by David Steeman.
 
 A [MeshCore](https://meshcore.io/) LoRa mesh client for the Fri3d Camp 2026 badge
 (ESP32-S3 + Seeed Wio-SX1262), packaged as a [MicroPythonOS](https://micropythonos.com) app with
-the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://badgehub.eu)).
+the app ID **`be.steeman.meshcore`**, published on [BadgeHub](https://badgehub.eu) as
+**MeshCore Badge**. A tag `vX.Y.Z` publishes a new version (the release workflow; it needs the
+repository secret `BADGEHUB_API_TOKEN`).
+
+**Installing from the AppStore fails on MicroPythonOS 0.23.1**, for this app and for others:
+BadgeHub ignores `Range` requests, so the download cannot resume when the connection drops, and
+a failed download leaves the app folder gone. Until that is fixed, install from source (below).
 
 - **Chats** — every channel and contact in one list, newest message first, with unread counters.
 - **Quick messages** — one press puts a phrase in your message ("OK", "On my way", ...); the list
@@ -29,7 +35,10 @@ the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://ba
 - **Quiet hours** — no buzzer between two hours of the day.
 - **Automatic contacts** — a chat node heard within N hops becomes a contact by itself.
 - **Position, backup** — a position in your advert; settings (never your keys) to and from the
-  SD card.
+  SD card (FAT32; the card must not be exFAT).
+- **Repeaters and room servers** — log in with a password (kept sealed on the badge), read a
+  repeater's status and its owner information. This app only reads from a server, also when the
+  password makes it administrator.
 - **Radio presets** — the presets published by the MeshCore project (EU/UK (Narrow) by default),
   or your own frequency, bandwidth, spreading factor, coding rate and power. Changed live.
 - **Identity** — Ed25519 keypair (pure-Python, on-device), signed adverts (manual, or automatic
@@ -40,6 +49,10 @@ the app ID **`be.steeman.meshcore`** (not yet published on [BadgeHub](https://ba
   LEDs in a colour per message kind (green DM, blue channel).
 
 Wire-compatible with real MeshCore nodes. Protocol logic is pure-Python and unit-tested off-badge.
+
+**On the radio:** the display and the LoRa chip share one SPI bus on this badge. The app pauses
+screen refreshes around every radio transaction and its watchdog recovers a chip that went
+silent anyway ([MicroPythonOS#426](https://github.com/MicroPythonOS/MicroPythonOS/issues/426)).
 
 **On the clock:** a badge without WiFi does not know the time. The app derives it from adverts of
 nodes that do (two that have to agree); until then the chat shows no times and retention does
