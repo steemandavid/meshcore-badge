@@ -31,6 +31,8 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   the details name the repeaters that first passed it on.
 - **Drafts** — leave a chat halfway through a message and it is still there when you come back;
   the Chats list shows "Draft: ...". Kept until the badge restarts.
+- **Repeaters nearby** — Discovered menu (MENU, or a long press on a node), Find repeaters nearby:
+  the repeaters in direct radio range answer, with how well each heard you and you it.
 - **Packet log** — Me tab, Packet log: the last 100 packets heard (route, type, path, size,
   signal), marked "decoded" when the app understood them.
 - **Search** — MENU on the Chats tab (or a long press on a chat), Search: every message that

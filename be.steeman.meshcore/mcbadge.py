@@ -366,6 +366,7 @@ class MeshCoreHome(Activity):
                 parts.append(ago(m.since_heard(n)))
                 self._row(("node", pub), self.contacts_list, "%s  %s%s" % (name, n.get("id", ""), mark),
                           lambda p=pub, t=n.get("type"): self._node_tapped(p, t),
+                          on_long=self._discovered_menu,
                           sub="  ".join(parts))
         self._rebuild(self.contacts_list, _fill)
 
@@ -394,6 +395,8 @@ class MeshCoreHome(Activity):
                                                            (2, "Repeaters"), (3, "Room servers"),
                                                            (4, "Sensors"))]
         menu("Discovered", [
+            ("Find repeaters nearby",
+             lambda: self.startActivity(Intent(activity_class=DiscoverActivity))),
             ("By last heard", lambda: set_sort("heard")), ("By name", lambda: set_sort("name")),
             ("By hops", lambda: set_sort("hops")),
             ("By distance", lambda: self._sort_by_distance(set_sort)),
@@ -1051,6 +1054,82 @@ class MeshCoreHome(Activity):
 # --------------------------------------------------------------------------- #
 # Settings: a list of rows, each one edited with the OS's InputActivity
 # --------------------------------------------------------------------------- #
+class DiscoverActivity(Activity):
+    """Which repeaters can this badge reach directly (F-CT-7)? Sends one discover request when
+    it opens; each repeater in range answers after a random delay with how well it heard us.
+    A tap opens the repeater."""
+
+    def __init__(self):
+        super().__init__()
+        self.list = None
+        self.head = None
+        self._sub = None
+        self._timer = None
+        self._dirty = True
+
+    def onCreate(self):
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        self.head = label(col, "Repeaters nearby", lv.font_montserrat_16)
+        bar = hrow(col)
+        button(bar, "Ask again", self._ask, grow=1)
+        self.list = rows_container(col)
+        self.setContentView(col)
+        self._ask()
+
+    def onResume(self, screen):
+        super().onResume(screen)
+        self._sub = lambda ev, data: self._on_event(ev)
+        MeshCoreManager.get_instance().add_subscriber(self._sub)
+        self._timer = lv.timer_create(lambda t: self._tick(), 1000, None)
+        self._dirty = True
+
+    def onPause(self, screen):
+        super().onPause(screen)
+        if self._sub is not None:
+            MeshCoreManager.get_instance().remove_subscriber(self._sub)
+            self._sub = None
+        if self._timer is not None:
+            self._timer.delete()
+            self._timer = None
+
+    def _ask(self):
+        ok, err = MeshCoreManager.get_instance().discover_repeaters()
+        if not ok:
+            notice(err or "Could not send")
+        self._dirty = True
+
+    def _on_event(self, event):
+        if event == "discover":
+            self._dirty = True
+
+    def _tick(self):
+        m = MeshCoreManager.get_instance()
+        found, waiting = m.discovered()
+        if not self._dirty and waiting:
+            return
+        was_waiting = getattr(self, "_was_waiting", None)
+        if not self._dirty and was_waiting == waiting:
+            return
+        self._dirty = False
+        self._was_waiting = waiting
+        self.head.set_text("Repeaters nearby: %d%s" % (len(found), ", listening..." if waiting else ""))
+        self.list.clean()
+        if not found:
+            hint(self.list, "Waiting for answers (up to a minute)." if waiting else
+                 "No repeater answered. Only repeaters in direct radio range answer.")
+        for r in found:
+            pub = r["pubkey"]
+            list_row(self.list, "%s  %s" % (r.get("name") or "repeater", pub[:2]),
+                     lambda p=pub: self.startActivity(Intent(activity_class=ServerActivity,
+                                                             extras={"pubkey": p})),
+                     sub="heard us at SNR %.1f, we hear it at %s%s" % (
+                         r["snr_in"], "SNR %.1f" % r["snr_out"] if r.get("snr_out") is not None else "?",
+                         ", %d dBm" % r["rssi"] if r.get("rssi") is not None else ""))
+
+
 class PacketLogActivity(Activity):
     """The packets the radio heard, newest first (F-RD-5): route, type, path, size and signal,
     marked "decoded" when this app understood it (an advert, a message for us, an answer).

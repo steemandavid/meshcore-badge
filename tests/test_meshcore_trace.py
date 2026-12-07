@@ -94,6 +94,36 @@ def test_trace_server_in_direct_range():
     print("trace a server: ok")
 
 
+def test_discover_repeaters():
+    import mcbadge_req as rq
+    from mcbadge_packet import make_header, PAYLOAD_TYPE_CONTROL
+    M._instance = None
+    m = M.get_instance()
+    m._tx_queue = []
+    _assert(m.discovered() == ([], False))
+    _assert(m.discover_repeaters() == (True, None))
+    pkt = MeshCorePacket.parse(m._tx_queue.pop()[0])
+    _assert(pkt.route_type == ROUTE_TYPE_DIRECT and pkt.payload_type == PAYLOAD_TYPE_CONTROL)
+    _assert(pkt.path_hash_count() == 0 and len(pkt.payload) == 10)
+    kind, filt, tag, since = struct.unpack("<BBII", pkt.payload)
+    _assert(kind == 0x80 and filt == 1 << 2 and since == 0)
+    rep = "72b5" + "11" * 30
+    m._nodes[rep] = {"pubkey": rep, "name": "BE-DDR-ON4BDS"}
+
+    def answer(pub, snr_x4, tag_):
+        data = struct.pack("<BbI", 0x90 | 2, snr_x4, tag_) + bytes.fromhex(pub)
+        return MeshCorePacket(make_header(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_CONTROL),
+                              encode_path_len(0), b"", data).to_bytes()
+    m._ingest(answer(rep, 46, tag), rssi=-58, snr=12.0)
+    m._ingest(answer("aa" * 32, -20, tag), rssi=-110, snr=-6.5)
+    m._ingest(answer("bb" * 32, 10, tag ^ 1), rssi=-80, snr=1.0)      # someone else's question
+    found, waiting = m.discovered()
+    _assert(waiting and [r["pubkey"] for r in found] == [rep, "aa" * 32], found)
+    _assert(found[0]["name"] == "BE-DDR-ON4BDS" and found[0]["snr_in"] == 11.5 and found[0]["snr_out"] == 12.0)
+    _assert(found[1]["snr_in"] == -5.0)
+    print("discover repeaters: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

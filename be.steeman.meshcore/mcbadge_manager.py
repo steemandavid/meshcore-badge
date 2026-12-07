@@ -27,7 +27,8 @@ from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              ROUTE_TYPE_FLOOD, ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_GRP_TXT,
                              PAYLOAD_TYPE_ADVERT, PAYLOAD_TYPE_TXT_MSG, PAYLOAD_TYPE_PATH,
                              PAYLOAD_TYPE_ACK, PAYLOAD_TYPE_RESPONSE, PAYLOAD_TYPE_REQ,
-                             PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_TRACE)
+                             PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_TRACE,
+                             PAYLOAD_TYPE_CONTROL)
 from mcbadge_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
 from mcbadge_advert import (parse_advert, build_advert_appdata, advert_signed_message,
                              assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES, ADV_TYPE_ROOM, ADV_TYPE_REPEATER,
@@ -1719,6 +1720,8 @@ class MeshCoreManager:
             pass
         elif pkt.payload_type == PAYLOAD_TYPE_TRACE and self._handle_trace(pkt):
             pass
+        elif pkt.payload_type == PAYLOAD_TYPE_CONTROL and self._handle_control(pkt):
+            pass
         else:
             summary = pkt.summary()
             print("MeshCore packet #%d: %s  hex=%s" % (self._count, summary, msg.hex()))
@@ -2941,6 +2944,55 @@ class MeshCoreManager:
             hashes, size = own, 2
         return self.send_trace(hashes, size, e.get("name") or self.name_by_prefix(pubkey_hex)
                                or pubkey_hex[:2])
+
+    # --- active discovery (F-CT-7) ------------------------------------------- #
+    def discover_repeaters(self):
+        """Ask the repeaters in direct range to answer (CONTROL, zero-hop). The answers come
+        in over a few seconds, as the "discover" event. Returns (ok, err)."""
+        problem = self._tx_ready()
+        if problem:
+            return (False, problem)
+        import os
+        tag = int.from_bytes(os.urandom(4), "little")
+        pkt = MeshCorePacket(make_header(ROUTE_TYPE_DIRECT, PAYLOAD_TYPE_CONTROL),
+                             encode_path_len(0), b"", mcbadge_req.encode_discover_req(tag))
+        self._discover = {"tag": tag, "sent_ms": self._now_ms(), "found": {}}
+        try:
+            self._remember(pkt.packet_hash())
+        except Exception:
+            pass
+        self._enqueue_tx(pkt.to_bytes())
+        print("MeshCore: discover sent (tag %08x)" % tag)
+        self._notify("discover", None)
+        return (True, None)
+
+    def discovered(self):
+        """[{"pubkey", "name", "type", "snr_in", "snr_out", "rssi"}], best heard first; and
+        whether we are still within the time answers can come."""
+        d = getattr(self, "_discover", None)
+        if not d:
+            return ([], False)
+        found = sorted(d["found"].values(), key=lambda r: -(r.get("snr_out") or -99))
+        waiting = self._ms_since(d["sent_ms"]) < mcbadge_req.DISCOVER_WAIT_MS
+        return (found, waiting)
+
+    def _handle_control(self, pkt):
+        if pkt.path_hash_count() or not pkt.payload or not (pkt.payload[0] & 0x80):
+            return False                     # only zero-hop control data is meant for us
+        d = getattr(self, "_discover", None)
+        r = mcbadge_req.parse_discover_resp(pkt.payload)
+        if r is None or not d or r["tag"] != d["tag"]:
+            return False
+        if self._ms_since(d["sent_ms"]) > mcbadge_req.DISCOVER_WAIT_MS:
+            return False
+        r["snr_out"] = pkt.snr
+        r["rssi"] = getattr(pkt, "rssi", None)
+        r["name"] = self.name_by_prefix(r["pubkey"], include_self=False)
+        d["found"][r["pubkey"]] = r
+        print("MeshCore: discover answer from %s (heard us at SNR %.1f)" % (
+            r["name"] or r["pubkey"][:4], r["snr_in"]))
+        self._notify("discover", r["pubkey"])
+        return True
 
     def trace_result(self, tag):
         """None while waiting; else {"lines", "snrs", ...}."""

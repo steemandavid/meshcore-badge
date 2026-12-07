@@ -85,6 +85,7 @@ CLI_READ_COMMANDS = (
     ("Repeat", "get repeat"),
     ("Owner", "get owner.info"),
     ("Flood max", "get flood.max"),
+    ("Flood adv.", "get flood.advert.interval"),
     ("Neighbors", "neighbors"),
 )
 _CLI_ALLOWED = tuple(c for _, c in CLI_READ_COMMANDS)
@@ -323,3 +324,32 @@ def permissions_text(perms, is_admin=False):
         return "admin"
     role = perms & 0x03          # PERM_ACL_ROLE_MASK: 1 guest, 2 read only, 3 admin
     return {0: "none", 1: "guest", 2: "read only", 3: "admin"}.get(role, "guest")
+
+
+# --- active discovery of repeaters in direct range (F-CT-7) ------------------- #
+# CONTROL packets, sent zero-hop (DIRECT, empty path) and never forwarded. From the firmware
+# (simple_repeater/MyMesh.cpp, sendNodeDiscoverReq and onControlDataRecv):
+#   request   [0x80 | prefix_only][type filter: bit per node type][tag u32 LE][since u32 LE]
+#   answer    [0x90 | node type][SNR x4 the repeater heard us with, int8][tag][public key 32]
+# Only repeaters answer (companions hand it to their app), each after a random delay.
+CTL_DISCOVER_REQ = 0x80
+CTL_DISCOVER_RESP = 0x90
+DISCOVER_WAIT_MS = 60000          # what the firmware waits for answers itself
+
+
+def encode_discover_req(tag, node_types=(2,), since=0):
+    filt = 0
+    for t in node_types:
+        filt |= 1 << t
+    return struct.pack("<BBII", CTL_DISCOVER_REQ, filt, tag & 0xFFFFFFFF, since & 0xFFFFFFFF)
+
+
+def parse_discover_resp(payload):
+    """{"type", "snr_in" (dB, how the node heard us), "tag", "pubkey" (hex)} or None."""
+    payload = bytes(payload)
+    if len(payload) < 6 + 32 or (payload[0] & 0xF0) != CTL_DISCOVER_RESP:
+        return None
+    snr = payload[1] - 256 if payload[1] > 127 else payload[1]
+    tag = struct.unpack_from("<I", payload, 2)[0]
+    return {"type": payload[0] & 0x0F, "snr_in": snr / 4.0, "tag": tag,
+            "pubkey": payload[6:38].hex()}
