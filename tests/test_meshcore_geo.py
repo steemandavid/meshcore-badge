@@ -36,6 +36,14 @@ def test_text():
     print("text: ok")
 
 
+def test_share_text():
+    t = g.share_text(51.0234, 3.5178)
+    _assert(t.startswith("My position: 51.02340, 3.51780 https://osm.org/?mlat=51.02340&mlon=3.51780"), t)
+    _assert(len(t) <= 150, "fits a message")
+    _assert(len(g.share_text(-33.123456, -170.123456)) <= 150)
+    print("share text: ok")
+
+
 def test_manager_distances():
     from mcbadge_manager import MeshCoreManager as M
     M._instance = None

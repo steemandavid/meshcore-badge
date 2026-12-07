@@ -18,7 +18,7 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
 
 - **Chats** — every channel and contact in one list, newest message first, with unread counters.
 - **Quick messages** — one press puts a phrase in your message ("OK", "On my way", ...); the list
-  is yours to edit.
+  is yours to edit. With your position set, "My position" puts it in, with a map link.
 - **Discovered nodes & contacts** — nodes heard via adverts, of every type (chat, repeater, room
   server, sensor), with hops and last-heard. Add a chat node as a contact to chat; favorites sort
   first. A contact's details (MENU, or a long press on it) show its key, route and signal; set its

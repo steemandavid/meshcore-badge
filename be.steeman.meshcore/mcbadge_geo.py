@@ -68,3 +68,10 @@ def distance_key(own, lat, lon):
     if own is None or not valid(own[0], own[1]) or not valid(lat, lon):
         return 1e12
     return distance_m(own[0], own[1], float(lat), float(lon))
+
+
+def share_text(lat, lon):
+    """Your position as a message (F-UX-3): readable, and a link a phone opens on a map. Five
+    decimals is about a metre."""
+    return "My position: %.5f, %.5f https://osm.org/?mlat=%.5f&mlon=%.5f#map=17/%.5f/%.5f" % (
+        lat, lon, lat, lon, lat, lon)

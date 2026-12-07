@@ -34,6 +34,7 @@ from mcbadge_chat import ChatActivity, ChannelChatActivity, DMChatActivity
 import mcbadge_manager
 import mcbadge_chat
 import mcbadge_clock
+import mcbadge_geo
 from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
 from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES, ADV_TYPE_REPEATER, ADV_TYPE_ROOM
 import mcbadge_req
@@ -1345,7 +1346,12 @@ class QuickPickActivity(Activity):
 
     def _fill(self):
         self.list.clean()
-        items = MeshCoreManager.get_instance().get_quick_messages()
+        m = MeshCoreManager.get_instance()
+        items = m.get_quick_messages()
+        pos = m.position()
+        if pos is not None:
+            text = mcbadge_geo.share_text(pos[0], pos[1])
+            button(self.list, lv.SYMBOL.GPS + " My position", lambda t=text: self._pick(t))
         if not items:
             hint(self.list, "The list is empty. Edit list adds messages.")
         for text in items:
