@@ -30,7 +30,7 @@ from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len,
                              PAYLOAD_TYPE_ANON_REQ)
 from mcbadge_channel import decode_group_text, encode_group_text, PUBLIC_CHANNEL, Channel
 from mcbadge_advert import (parse_advert, build_advert_appdata, advert_signed_message,
-                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES, ADV_TYPE_ROOM,
+                             assemble_advert_payload, ADV_TYPE_CHAT, ADV_TYPE_SENSOR, ADV_TYPE_NAMES, ADV_TYPE_ROOM, ADV_TYPE_REPEATER,
                              contact_share_uri, channel_share_uri, parse_channel_uri,
                              normalize_channel_key)
 # Import siblings at module load (while the app dir is on sys.path) and reference them by
@@ -1767,6 +1767,8 @@ class MeshCoreManager:
         name = adv.get("name") or ""
         if "\\x" in name or any(ord(c) < 32 for c in name):
             name = ""   # undecodable bytes are not a name
+        if name and adv["type"] in (ADV_TYPE_REPEATER, ADV_TYPE_ROOM):
+            self._keep_server_name(adv["pubkey"], name)
         if not name:
             # an advert without a name is still a node: label it with what it is
             name = "%s %s" % (ADV_TYPE_NAMES[adv["type"]], adv["id"])
@@ -3272,6 +3274,30 @@ class MeshCoreManager:
             out.append(self.name_by_prefix(h, include_self=False) or h)
         return out
 
+    MAX_SERVER_NAMES = 64
+
+    def _server_names(self):
+        """Names of repeaters and room servers heard in adverts, kept across reboots: they
+        advertise only every few hours, and a route is unreadable without them."""
+        if getattr(self, "_server_names_cache", None) is None:
+            self._server_names_cache = self._get_dict("server_names")
+        return self._server_names_cache
+
+    def _keep_server_name(self, pubkey_hex, name):
+        names = self._server_names()
+        if names.get(pubkey_hex) == name:
+            return                                  # nothing new: no flash write
+        names.pop(pubkey_hex, None)
+        names[pubkey_hex] = name
+        while len(names) > self.MAX_SERVER_NAMES:
+            names.pop(next(iter(names)))
+        try:
+            ed = self._prefs().edit()
+            ed.put_dict("server_names", names)
+            ed.commit()
+        except Exception as e:
+            print("MeshCore: server names not saved:", repr(e))
+
     def name_by_prefix(self, prefix_hex, include_self=True):
         """The name of a node whose public key starts with prefix_hex: a contact, a node
         heard this session, or this badge. None when unknown or not unique."""
@@ -3286,6 +3312,9 @@ class MeshCoreManager:
             for k, v in table.items():
                 if k.startswith(prefix_hex) and v.get("name"):
                     names[k] = v["name"]
+        for k, v in self._server_names().items():
+            if k.startswith(prefix_hex) and k not in names:
+                names[k] = v
         return list(names.values())[0] if len(names) == 1 else None
 
     def get_channels(self):

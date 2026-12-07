@@ -107,6 +107,40 @@ def test_server_data_survives_a_setting():
     print("server data survives a setting: ok")
 
 
+def test_repeater_names_survive_a_reboot():
+    import struct
+    from mcbadge_advert import ADV_TYPE_REPEATER, ADV_TYPE_CHAT, ADV_NAME_MASK
+    from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len, ROUTE_TYPE_FLOOD,
+                                PAYLOAD_TYPE_ADVERT)
+
+    def advert(pub, flags, name):
+        payload = pub + struct.pack("<I", 1796626000) + b"\x00" * 64 + bytes([flags]) + name
+        return MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_ADVERT),
+                              encode_path_len(0), b"", payload).to_bytes()
+
+    FILES.clear()
+    M._instance = None
+    m = M.get_instance()
+    rep = bytes.fromhex("72b5") + bytes(30)
+    chat = bytes.fromhex("72b6") + bytes(30)
+    m._ingest(advert(rep, ADV_TYPE_REPEATER | ADV_NAME_MASK, b"BE-DDR-ON4BDS"), rssi=-60, snr=10)
+    m._ingest(advert(chat, ADV_TYPE_CHAT | ADV_NAME_MASK, b"someone"), rssi=-60, snr=10)
+    _assert(_stored("server_names") == {rep.hex(): "BE-DDR-ON4BDS"}, _stored("server_names"))
+    writes = dict(FILES)
+    m._keep_server_name(rep.hex(), "BE-DDR-ON4BDS")
+    _assert(FILES == writes, "the same name again is no flash write")
+    M._instance = None                      # rebooted: the node list is empty again
+    m2 = M.get_instance()
+    _assert(m2.get_node(rep.hex()) is None)
+    _assert(m2.route_names({"route": "72b5a6c9", "route_hs": 2}) == ["BE-DDR-ON4BDS", "a6c9"])
+    # bounded
+    for i in range(M.MAX_SERVER_NAMES + 5):
+        m2._keep_server_name("%064x" % i, "r%d" % i)
+    _assert(len(_stored("server_names")) == M.MAX_SERVER_NAMES)
+    _assert(rep.hex() not in _stored("server_names"), "the oldest name goes first")
+    print("repeater names survive a reboot: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
