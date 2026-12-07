@@ -7,9 +7,14 @@ notification.
   TX       6E400003-...  we notify an answer or push frame
 
 Pairing as the firmware does it: a fixed 6-digit PIN that the badge shows and the phone types
-(passkey entry, MITM, bonded). Writes need an authenticated link, so an app that is not
-paired cannot send a command. Bonds are kept in the app's store, so the phone stays paired
+(passkey entry, MITM, bonded). Bonds are kept in the app's store, so the phone stays paired
 across a reboot of the badge.
+
+Unlike the firmware, the characteristics carry no security flags: the badge asks for pairing
+itself as soon as a phone connects, and ignores every command until the link is authenticated
+with the PIN. A link that is only encrypted (Just Works, no PIN) is dropped, and so is a phone
+that has not paired 30 s after connecting. With the flags, a host without the PIN kept pairing
+again after each refused write, and badge #2 froze completely every time (2026-12-07).
 
 The IRQ handler only queues: frames are handled and sent on the manager's worker thread, in
 `pump`, which is where the radio is driven too.
@@ -45,6 +50,17 @@ TX_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 _UART_UUID_LE = bytes(reversed(bytes.fromhex("6E400001B5A3F393E0A9E50E24DCCA9E")))
 
 MAX_BONDS = 8
+PAIR_TIMEOUT_MS = 30000
+
+
+def _ticks():
+    import time
+    return time.ticks_ms()
+
+
+def _ticks_diff(a, b):
+    import time
+    return time.ticks_diff(a, b)
 BOND_STORE = "ble-bonds"
 
 
@@ -69,6 +85,10 @@ class BleTransport:
         self._pending = None
         self._secrets = {}
         self._bonds_dirty = False
+        self._ask_pair = False
+        self._kick = False
+        self._conn_ms = 0
+        self.refused = 0
         self._notes = []               # IRQ messages, printed by pump: no output inside the stack
         self._load_bonds()
         if bluetooth is None:
@@ -84,8 +104,7 @@ class BleTransport:
         self.ble.irq(self._irq)
         ((self.tx, self.rx),) = self.ble.gatts_register_services((
             (bluetooth.UUID(UART_UUID), ((bluetooth.UUID(TX_UUID), _FLAG_READ | _FLAG_NOTIFY),
-                                         (bluetooth.UUID(RX_UUID), _FLAG_WRITE | _FLAG_WRITE_NO_RESPONSE |
-                                          _FLAG_WRITE_ENCRYPTED | _FLAG_WRITE_AUTHENTICATED))),))
+                                         (bluetooth.UUID(RX_UUID), _FLAG_WRITE | _FLAG_WRITE_NO_RESPONSE))),))
         self.ble.gatts_set_buffer(self.rx, 256, False)
         self._advertise()
 
@@ -112,7 +131,7 @@ class BleTransport:
         self.c.set_connected(False)
 
     def status(self):
-        return {"connected": self.conn is not None, "paired": self.paired,
+        return {"connected": self.conn is not None, "paired": self.paired, "refused": self.refused,
                 "mtu": self.mtu, "app": self.c.app_name if self.conn is not None else ""}
 
     def _note(self, text):
@@ -126,25 +145,36 @@ class BleTransport:
             self.mtu = 23
             self.encrypted = self.paired = False
             self._pending = None
-            self.c.set_connected(True)
+            self._ask_pair = True          # pump asks the phone to pair (not from the IRQ)
+            self._kick = False
+            self._conn_ms = _ticks()
             self._note("phone connected")
         elif event == _IRQ_CENTRAL_DISCONNECT:
             self.conn = None
             self.encrypted = self.paired = False
             self._pending = None
+            self._ask_pair = self._kick = False
             self.c.set_connected(False)
             self._note("phone disconnected")
             self._advertise()
         elif event == _IRQ_GATTS_WRITE:
             conn, handle = data[0], data[1]
             if handle == self.rx:
-                self.c.feed(self.ble.gatts_read(self.rx))
+                data = self.ble.gatts_read(self.rx)
+                if self.paired:
+                    self.c.feed(data)
+                else:
+                    self.refused += 1          # not paired with the PIN: ignored
         elif event == _IRQ_MTU_EXCHANGED:
             self.mtu = data[1]
         elif event == _IRQ_ENCRYPTION_UPDATE:
             conn, encrypted, authenticated, bonded, key_size = data
             self.encrypted = bool(encrypted)
-            self.paired = bool(authenticated)
+            self.paired = bool(encrypted and authenticated)
+            if self.paired:
+                self.c.set_connected(True)
+            elif encrypted:
+                self._kick = True              # encrypted without the PIN: not ours
             self._note("encrypted=%s authenticated=%s bonded=%s" % (encrypted, authenticated, bonded))
         elif event == _IRQ_PASSKEY_ACTION:
             conn, action, passkey = data
@@ -214,11 +244,29 @@ class BleTransport:
         did = self.c.poll()
         while self._notes:
             print("MeshCore BLE:", self._notes.pop(0))
+        conn = self.conn
+        if conn is not None:
+            if self._ask_pair:
+                self._ask_pair = False
+                try:
+                    self.ble.gap_pair(conn)
+                except Exception as e:
+                    print("MeshCore BLE: pairing request failed:", repr(e))
+            if self._kick or (not self.paired and _ticks_diff(_ticks(), self._conn_ms) > PAIR_TIMEOUT_MS):
+                print("MeshCore BLE: %s, disconnecting" % (
+                    "paired without the PIN" if self._kick else "no pairing in time"))
+                self._kick = False
+                self._conn_ms = _ticks()
+                try:
+                    self.ble.gap_disconnect(conn)
+                except Exception:
+                    pass
+                return True
         if self._bonds_dirty:
             self._bonds_dirty = False
             self._save_bonds()
         for _ in range(4):
-            if self.conn is None:
+            if self.conn is None or not self.paired:
                 return did
             f = self._pending if self._pending is not None else self.c.take_out()
             if f is None:
