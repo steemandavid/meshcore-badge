@@ -10,11 +10,18 @@ Pairing as the firmware does it: a fixed 6-digit PIN that the badge shows and th
 (passkey entry, MITM, bonded). Bonds are kept in the app's store, so the phone stays paired
 across a reboot of the badge.
 
-Unlike the firmware, the characteristics carry no security flags: the badge asks for pairing
-itself as soon as a phone connects, and ignores every command until the link is authenticated
-with the PIN. A link that is only encrypted (Just Works, no PIN) is dropped, and so is a phone
-that has not paired 30 s after connecting. With the flags, a host without the PIN kept pairing
-again after each refused write, and badge #2 froze completely every time (2026-12-07).
+As in the firmware, the RX characteristic needs an authenticated link, so the phone starts the
+pairing on its first write. Commands that still arrive on a link without the PIN are ignored, a
+link that is only encrypted (Just Works) is dropped, and so is a phone that has not paired 60 s
+after connecting.
+
+MicroPython 1.27 freezes the whole badge (USB included) on NimBLE's "repeat pairing": a phone
+that forgot the badge pairs again while the badge still holds the old bond. MicroPython then
+deletes the old bond from inside the stack's GAP callback (extmod/nimble/modbluetooth_nimble.c).
+To avoid it, `_get_secret` never answers a lookup of a peer's keys by address: NimBLE then sees
+no old bond, does not raise repeat pairing, and the new bond simply overwrites the old one.
+Reconnecting with a bond still works: that looks up our own keys, and the peer's identity keys
+are read by index. Verified on badge #2 with a bare script (2026-12-07).
 
 The IRQ handler only queues: frames are handled and sent on the manager's worker thread, in
 `pump`, which is where the radio is driven too.
@@ -42,6 +49,7 @@ _FLAG_WRITE_ENCRYPTED = 0x1000
 _FLAG_WRITE_AUTHENTICATED = 0x2000
 
 _IO_DISPLAY_ONLY = 0
+_SECRET_PEER = 2                 # BLE_STORE_OBJ_TYPE_PEER_SEC
 _PASSKEY_ACTION_DISPLAY = 3
 
 UART_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -50,7 +58,7 @@ TX_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 _UART_UUID_LE = bytes(reversed(bytes.fromhex("6E400001B5A3F393E0A9E50E24DCCA9E")))
 
 MAX_BONDS = 8
-PAIR_TIMEOUT_MS = 30000
+PAIR_TIMEOUT_MS = 60000
 
 
 def _ticks():
@@ -85,7 +93,6 @@ class BleTransport:
         self._pending = None
         self._secrets = {}
         self._bonds_dirty = False
-        self._ask_pair = False
         self._kick = False
         self._conn_ms = 0
         self.refused = 0
@@ -104,7 +111,8 @@ class BleTransport:
         self.ble.irq(self._irq)
         ((self.tx, self.rx),) = self.ble.gatts_register_services((
             (bluetooth.UUID(UART_UUID), ((bluetooth.UUID(TX_UUID), _FLAG_READ | _FLAG_NOTIFY),
-                                         (bluetooth.UUID(RX_UUID), _FLAG_WRITE | _FLAG_WRITE_NO_RESPONSE))),))
+                                         (bluetooth.UUID(RX_UUID), _FLAG_WRITE | _FLAG_WRITE_NO_RESPONSE |
+                                          _FLAG_WRITE_ENCRYPTED | _FLAG_WRITE_AUTHENTICATED))),))
         self.ble.gatts_set_buffer(self.rx, 256, False)
         self._advertise()
 
@@ -145,7 +153,6 @@ class BleTransport:
             self.mtu = 23
             self.encrypted = self.paired = False
             self._pending = None
-            self._ask_pair = True          # pump asks the phone to pair (not from the IRQ)
             self._kick = False
             self._conn_ms = _ticks()
             self._note("phone connected")
@@ -153,7 +160,7 @@ class BleTransport:
             self.conn = None
             self.encrypted = self.paired = False
             self._pending = None
-            self._ask_pair = self._kick = False
+            self._kick = False
             self.c.set_connected(False)
             self._note("phone disconnected")
             self._advertise()
@@ -211,6 +218,8 @@ class BleTransport:
                         return v
                     i += 1
             return None
+        if sec_type == _SECRET_PEER:
+            return None            # no repeat pairing: see the module docstring
         return self._secrets.get((sec_type, bytes(key)))
 
     def _load_bonds(self):
@@ -246,12 +255,6 @@ class BleTransport:
             print("MeshCore BLE:", self._notes.pop(0))
         conn = self.conn
         if conn is not None:
-            if self._ask_pair:
-                self._ask_pair = False
-                try:
-                    self.ble.gap_pair(conn)
-                except Exception as e:
-                    print("MeshCore BLE: pairing request failed:", repr(e))
             if self._kick or (not self.paired and _ticks_diff(_ticks(), self._conn_ms) > PAIR_TIMEOUT_MS):
                 print("MeshCore BLE: %s, disconnecting" % (
                     "paired without the PIN" if self._kick else "no pairing in time"))
