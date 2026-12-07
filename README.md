@@ -32,7 +32,8 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   "Send again" or "Stop waiting". A line per day, and between read and unread messages.
 - **Channels your way** — rename a private channel, mute it, keep its messages for N days, sort
   by name; block a sender.
-- **Quiet hours** — no buzzer between two hours of the day.
+- **Quiet hours** — no buzzer between two hours of the day. Times on screen and quiet hours follow
+  the time zone chosen in the MicroPythonOS settings (Settings, Timezone).
 - **Automatic contacts** — a chat node heard within N hops becomes a contact by itself.
 - **Position, backup** — a position in your advert; settings (never your keys) to and from the
   SD card (FAT32; the card must not be exFAT).
