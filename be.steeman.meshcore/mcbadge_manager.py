@@ -2969,6 +2969,36 @@ class MeshCoreManager:
         self._reset_path(pubkey_hex, "forgotten")
         self._notify("contacts", pubkey_hex)
 
+    # --- search (F-UX-5) ------------------------------------------------------ #
+    def search_messages(self, query, limit=40):
+        """Messages whose text or sender contains every word of query (case ignored), over
+        every channel and contact chat, newest first: [{"key", "kind", "title", "ts", "sender",
+        "text", "incoming"}]. Only what is kept on the badge is searched."""
+        words = [w for w in (query or "").lower().split() if w]
+        if not words:
+            return []
+        hits = []
+
+        def scan(key, kind, title, msgs):
+            for i, msg in enumerate(msgs):
+                text = msg.get("text") or ""
+                sender = (msg.get("sender") or "") if msg.get("incoming") else "me"
+                hay = (text + " " + sender).lower()
+                if all(w in hay for w in words):
+                    hits.append({"key": key, "kind": kind, "title": title, "ts": msg.get("ts") or 0,
+                                 "sender": sender, "text": text, "incoming": bool(msg.get("incoming")),
+                                 "order": i})
+
+        for name, msgs in self._messages.items():
+            if self.get_channel(name) is not None:
+                scan(name, "channel", name, msgs)
+        for pub, msgs in self._dm_messages.items():
+            c = self._contacts.get(pub)
+            if c is not None:
+                scan(pub, "dm", c.get("name") or pub[:2], msgs)
+        hits.sort(key=lambda h: (h["ts"], h["order"]), reverse=True)
+        return hits[:limit]
+
     # --- drafts (F-UX-4) ------------------------------------------------------ #
     def get_draft(self, key):
         """The unsent text of a chat (a channel name or a contact's key), kept while the badge

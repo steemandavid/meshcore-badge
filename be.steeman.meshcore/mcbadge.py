@@ -33,6 +33,7 @@ from mcbadge_chat import ChatActivity, ChannelChatActivity, DMChatActivity
 
 import mcbadge_manager
 import mcbadge_chat
+import mcbadge_clock
 from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
 from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES, ADV_TYPE_REPEATER, ADV_TYPE_ROOM
 import mcbadge_req
@@ -214,6 +215,7 @@ class MeshCoreHome(Activity):
                 icon = lv.SYMBOL.CALL if c["kind"] == "dm" else self._channel_icon(c["key"])
                 self._row(("chat", c["key"]), self.chats_list, c["title"],
                           lambda k=c["key"], kind=c["kind"]: self._open_chat(k, kind),
+                          on_long=lambda k=c["key"]: self._chats_menu(k),
                           sub=("Draft: " + m.get_draft(c["key"])) if m.get_draft(c["key"])
                           else (c["last_text"] or "no messages yet"), badge=c["unread"], icon=icon)
         self._rebuild(self.chats_list, _fill)
@@ -229,6 +231,30 @@ class MeshCoreHome(Activity):
         cls = DMChatActivity if kind == "dm" else ChannelChatActivity
         extra = {"pubkey": key} if kind == "dm" else {"channel": key}
         self.startActivity(Intent(activity_class=cls, extras=extra))
+
+    def _chats_menu(self, chat_key=None):
+        """MENU on the Chats tab, or a long press on a chat."""
+        m = MeshCoreManager.get_instance()
+        items = [("Search", self._ask_search), ("Mark all read", self._mark_all_read)]
+        if chat_key is not None:
+            items.insert(0, ("Mark read", lambda k=chat_key: m.clear_unread(k)))
+        menu("Chats", items)
+
+    def _ask_search(self):
+        setting = {"key": "search", "title": "Search messages", "ui": "textarea",
+                   "placeholder": "words to find",
+                   "note": "Finds messages that contain every word, in every chat kept on "
+                           "this badge, newest first. The sender's name counts too."}
+        self.startActivityForResult(
+            Intent(activity_class=InputActivity, extras={"setting": setting, "value": ""}),
+            self._on_search)
+
+    def _on_search(self, result):
+        if not result or not result.get("result_code"):
+            return
+        query = (result.get("data", {}).get("value") or "").strip()
+        if query:
+            self.startActivity(Intent(activity_class=SearchActivity, extras={"query": query}))
 
     def _mark_all_read(self):
         MeshCoreManager.get_instance().mark_all_read()
@@ -860,10 +886,7 @@ class MeshCoreHome(Activity):
         key = self._focused
         m = MeshCoreManager.get_instance()
         if tab == 0:
-            items = [("Mark all read", self._mark_all_read)]
-            if key and key[0] == "chat":
-                items.insert(0, ("Mark read", lambda k=key[1]: m.clear_unread(k)))
-            menu("Chats", items)
+            self._chats_menu(key[1] if key and key[0] == "chat" else None)
         elif tab == 1 and key and key[0] == "contact":
             self._contact_menu(key[1])
         elif tab == 1:
@@ -1026,6 +1049,36 @@ class MeshCoreHome(Activity):
 # --------------------------------------------------------------------------- #
 # Settings: a list of rows, each one edited with the OS's InputActivity
 # --------------------------------------------------------------------------- #
+class SearchActivity(Activity):
+    """The messages that match a search (F-UX-5); a tap opens the chat. Extras: query."""
+
+    def onCreate(self):
+        intent = self.getIntent()
+        query = ((intent.extras if intent is not None else {}) or {}).get("query") or ""
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        hits = MeshCoreManager.get_instance().search_messages(query)
+        label(col, "\"%s\": %s" % (query, "%d found" % len(hits) if hits else "nothing found"),
+              lv.font_montserrat_16)
+        lst = rows_container(col)
+        for h in hits:
+            when = ("%s %s" % (mcbadge_clock.format_day(h["ts"]), mcbadge_clock.format_time(h["ts"]))
+                    ).strip() if h["ts"] else ""
+            list_row(lst, "%s  %s" % (h["title"], when),
+                     lambda k=h["key"], kind=h["kind"]: self._open(k, kind),
+                     sub="%s: %s" % (h["sender"], h["text"]))
+        if len(hits) >= 40:
+            hint(lst, "The newest 40. Add a word to narrow it down.")
+        self.setContentView(col)
+
+    def _open(self, key, kind):
+        cls = DMChatActivity if kind == "dm" else ChannelChatActivity
+        extra = {"pubkey": key} if kind == "dm" else {"channel": key}
+        self.startActivity(Intent(activity_class=cls, extras=extra))
+
+
 class SettingsListActivity(Activity):
     """A list of settings rows.
 

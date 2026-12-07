@@ -31,6 +31,8 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   the details name the repeaters that first passed it on.
 - **Drafts** — leave a chat halfway through a message and it is still there when you come back;
   the Chats list shows "Draft: ...". Kept until the badge restarts.
+- **Search** — MENU on the Chats tab (or a long press on a chat), Search: every message that
+  contains all the words, in every chat, newest first; a tap opens the chat.
 - **Public `#` channels** — send/receive group messages, interoperable with the MeshCore apps.
 - **Private channels** — a new key generated on the badge, a key in hex or base64, or a
   `meshcore://channel/add` link; share a channel as a QR code.
