@@ -64,14 +64,18 @@ MICROPYTHON_LACKS = (
     ".focus_obj(",
     # the MicroPython of this build has no struct.Struct class (plain pack/unpack_from only)
     "struct.Struct(",
+    # LVGL 9 binding: child.scroll_to_view(anim); the old parent.scroll_to_view(child, anim)
+    # raises a TypeError (seen 2026-12-07: a chat never scrolled to its "new" divider)
+    ".scroll_to_view(self.",
 )
 
 
 def check_micropython(appdir):
     """Every .py is scanned for what desktop Python has and MicroPython lacks."""
     errors = 0
-    app_import = re.compile(r"^\s+(from|import)\s+(meshcore\w*)")
-    top_import = re.compile(r"^(from|import)\s+(meshcore\w*)")
+    # the app's modules are named mcbadge_* (entrypoint mcbadge.py) since 2026-12-07
+    app_import = re.compile(r"^\s+(from|import)\s+(mcbadge\w*)")
+    top_import = re.compile(r"^(from|import)\s+(mcbadge\w*)")
     for name in sorted(os.listdir(appdir)):
         if not name.endswith(".py"):
             continue
@@ -95,12 +99,12 @@ def check_micropython(appdir):
                 # is only on the import path while the app starts, so this fails later (or,
                 # for the UI module, quietly loads a second copy of it).
                 m_ = app_import.match(line)
-                if m_ and m_.group(2) not in at_top and m_.group(2) not in ("meshcore",):
+                if m_ and m_.group(2) not in at_top and m_.group(2) not in ("mcbadge",):
                     errors += fail("%s:%d: late import of %s, which this file does not import "
                                    "at the top; import it there" % (name, lineno, m_.group(2)))
-                elif m_ and m_.group(2) == "meshcore":
+                elif m_ and m_.group(2) == "mcbadge":
                     errors += fail("%s:%d: late import of the UI module; the screens are wired "
-                                   "together at the end of meshcore.py instead" % (name, lineno))
+                                   "together at the end of mcbadge.py instead" % (name, lineno))
                 stripped = code.strip()
                 if stripped.startswith("async ") or stripped.startswith("await "):
                     errors += fail("%s:%d uses async/await, which this app does not use on the "

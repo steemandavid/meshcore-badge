@@ -178,7 +178,7 @@ class ChatActivity(Activity):
         self._shown_n = n
         try:
             if scroll and self._divider is not None:
-                self.msg_area.scroll_to_view(self._divider, False)
+                self._divider.scroll_to_view(False)          # LVGL 9: called on the child
             elif scroll or self._follow:
                 self.msg_area.scroll_to_y(0x7FFFFFFF, False)     # follow the newest
         except Exception as e:
