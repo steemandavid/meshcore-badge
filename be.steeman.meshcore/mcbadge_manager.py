@@ -1831,6 +1831,7 @@ class MeshCoreManager:
             "hops": pkt.path_hash_count(),
             "incoming": True,
         }
+        self._note_route(msg, pkt)
         if self._dup_message(("ch", decoded["channel"], msg["sender"], msg["text"]),
                              msg["ts"], window=CH_MAX_SENDS):
             print("MeshCore [%s] %s: (resend, already shown)" % (decoded["channel"], msg["sender"]))
@@ -1907,6 +1908,7 @@ class MeshCoreManager:
         name = contact.get("name") or ("%02x" % got["src_hash"])
         msg = {"ts": got["timestamp"], "sender": name, "text": got["text"],
                "rssi": rssi, "snr": pkt.snr, "hops": pkt.path_hash_count(), "incoming": True}
+        self._note_route(msg, pkt)
         # A resend must still be ACKED -- they are resending precisely because our ack was
         # lost -- but it must not show up in the chat a second time.
         dup = self._dup_message(("dm", pub_hex, got["text"]), msg["ts"])
@@ -3231,13 +3233,38 @@ class MeshCoreManager:
     def get_node(self, pubkey_hex):
         return self._nodes.get(pubkey_hex)
 
-    def name_by_prefix(self, prefix_hex):
+    @staticmethod
+    def _note_route(msg, pkt):
+        """Keep the repeaters a flooded message came through (F-DM-5): hex, with the size of
+        one hash, so the details can name them."""
+        try:
+            path = bytes(pkt.path or b"")
+            if path:
+                msg["route"] = path.hex()
+                msg["route_hs"] = pkt.path_hash_size()
+        except Exception:
+            pass
+
+    def route_names(self, msg):
+        """The repeaters of a message's route, first to last: a name where one is known, else
+        the hash in hex. [] without a route."""
+        route = (msg or {}).get("route")
+        if not route:
+            return []
+        step = 2 * ((msg.get("route_hs") or 1))
+        out = []
+        for i in range(0, len(route) - step + 1, step):
+            h = route[i:i + step]
+            out.append(self.name_by_prefix(h, include_self=False) or h)
+        return out
+
+    def name_by_prefix(self, prefix_hex, include_self=True):
         """The name of a node whose public key starts with prefix_hex: a contact, a node
         heard this session, or this badge. None when unknown or not unique."""
         prefix_hex = (prefix_hex or "").lower()
         if not prefix_hex:
             return None
-        pub, _ = self.get_identity()
+        pub, _ = self.get_identity() if include_self else (None, None)
         if pub is not None and bytes(pub).hex().startswith(prefix_hex):
             return self.nickname() or "this badge"
         names = {}

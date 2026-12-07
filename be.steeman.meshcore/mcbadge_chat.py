@@ -241,6 +241,9 @@ class ChatActivity(Activity):
         hops = m.get("hops")
         if hops:
             lines.append("%d hop%s" % (hops, "" if hops == 1 else "s"))
+            via = mgr.route_names(m)
+            if via:
+                lines.append("Via " + " > ".join(via))
         if not m.get("incoming"):
             if m.get("failed"):
                 lines.append("Not delivered.")

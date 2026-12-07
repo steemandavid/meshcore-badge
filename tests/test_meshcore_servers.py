@@ -207,6 +207,25 @@ def test_timestamps_never_go_back_across_a_reboot():
     print("timestamps across a reboot: ok")
 
 
+def test_route_names():
+    """F-DM-5: the repeaters a message came through, by name where known."""
+    m = _fresh()
+    m._nodes["d7" + "00" * 31] = {"pubkey": "d7" + "00" * 31, "name": "badge two"}
+    m._nodes["deb2" + "00" * 30] = {"pubkey": "deb2" + "00" * 30, "name": "Sconarda"}
+    m._nodes["deb3" + "00" * 30] = {"pubkey": "deb3" + "00" * 30, "name": "other"}
+    pkt = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_PATH),
+                         encode_path_len(3, 2), bytes.fromhex(SRV[:4] + "deb28454"), b"x")
+    msg = {"hops": pkt.path_hash_count()}
+    m._note_route(msg, pkt)
+    _assert(msg["route"] == SRV[:4] + "deb28454" and msg["route_hs"] == 2, msg)
+    _assert(m.route_names(msg) == ["REP", "Sconarda", "8454"], m.route_names(msg))
+    # 1-byte hashes: "de" fits two nodes, so it stays a hash; our own key never names a hop
+    msg = {"route": "%02xde" % ME_PUB[0], "route_hs": 1}
+    _assert(m.route_names(msg) == ["%02x" % ME_PUB[0], "de"], m.route_names(msg))
+    _assert(m.route_names({}) == [] and m.route_names({"route": ""}) == [])
+    print("route names: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
