@@ -252,6 +252,13 @@ def main():
         if reboot_and_wait(port):
             print("verifying again after the reboot")
             problems = verify(port, appdir, files)
+            for _ in range(2):
+                if not problems:
+                    break
+                # The radio worker runs again now, and one of its log lines can break the line
+                # of a file's hash. A file that really differs differs again.
+                print("checking once more (radio log lines can garble a hash line)")
+                problems = verify(port, appdir, files)
     elif not problems:
         # No reboot: the old code keeps running, so give it its worker back if the service is on.
         mpremote(port, "exec", "import mcbadge_manager as mm\n"
