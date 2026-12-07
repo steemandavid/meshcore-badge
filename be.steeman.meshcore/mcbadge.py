@@ -72,7 +72,7 @@ class MeshCoreHome(Activity):
         self.channels_list = None
         self.seg_buttons = {}
         self.mode = MODE_CONTACTS
-        self.disc_sort = "heard"       # heard | name | hops
+        self.disc_sort = "heard"       # heard | name | hops | distance
         self.disc_filter = 0           # 0 = every type, else an ADV_TYPE_*
         self.name_label = None
         self.identity_label = None
@@ -292,6 +292,9 @@ class MeshCoreHome(Activity):
         if path:
             hops = ((c.get("path_raw") or 0) & 63) or len(path)
             parts.append("%d hop%s" % (hops, "" if hops == 1 else "s"))
+        dist = MeshCoreManager.get_instance().distance_text(c)
+        if dist:
+            parts.append(dist)
         return "  ".join(parts)
 
     def _open_contact(self, pubkey_hex, node_type):
@@ -329,6 +332,9 @@ class MeshCoreHome(Activity):
                 if rssi is not None:
                     parts.append("%ddBm" % rssi)
                 parts.append("%s hop%s" % (n.get("hops", 0), "" if n.get("hops", 0) == 1 else "s"))
+                dist = m.distance_text(n)
+                if dist:
+                    parts.append(dist)
                 parts.append(ago(m.since_heard(n)))
                 self._row(("node", pub), self.contacts_list, "%s  %s%s" % (name, n.get("id", ""), mark),
                           lambda p=pub, t=n.get("type"): self._node_tapped(p, t),
@@ -343,6 +349,9 @@ class MeshCoreHome(Activity):
             return sorted(nodes, key=lambda n: (n.get("name") or "~").lower())
         if self.disc_sort == "hops":
             return sorted(nodes, key=lambda n: (n.get("hops", 0), -(n.get("seq", 0))))
+        if self.disc_sort == "distance":
+            # nearest first; nodes without a position after them, newest first
+            return sorted(nodes, key=lambda n: (m.distance_key(n), -(n.get("seq", 0))))
         return nodes
 
     def _discovered_menu(self):
@@ -358,10 +367,18 @@ class MeshCoreHome(Activity):
                                                            (4, "Sensors"))]
         menu("Discovered", [
             ("By last heard", lambda: set_sort("heard")), ("By name", lambda: set_sort("name")),
-            ("By distance (hops)", lambda: set_sort("hops")),
+            ("By hops", lambda: set_sort("hops")),
+            ("By distance", lambda: self._sort_by_distance(set_sort)),
             ("Show: %s" % dict((b, a) for a, b in types).get(self.disc_filter, "?"),
              lambda: menu("Show", [(a, lambda t=t: set_filter(t)) for a, t in types] + [("Cancel", None)])),
             ("Cancel", None)])
+
+    def _sort_by_distance(self, set_sort):
+        if MeshCoreManager.get_instance().position() is None:
+            notice("Set your own position first (Settings, Position): distances are measured "
+                   "from there to the nodes that advertise one.")
+            return
+        set_sort("distance")
 
     def _node_tapped(self, pubkey_hex, node_type):
         m = MeshCoreManager.get_instance()
@@ -1471,7 +1488,9 @@ class ContactActivity(Activity):
         self._row(self.list, "Signal", "%s dBm%s" % (rssi, ", SNR %.1f" % snr if snr is not None else "")
                   if rssi is not None else "")
         self._row(self.list, "Last heard", ago(heard) or "this session" if heard is not None else "not yet")
-        self._row(self.list, "Position", pos or "not advertised")
+        dist = m.distance_text(c)
+        self._row(self.list, "Position", (pos + ("  (%s)" % dist if dist else "")) if pos
+                  else "not advertised")
         bar = hrow(self.list)
         button(bar, "Chat", lambda: self._open_chat(), grow=1)
         button(bar, "Unfavorite" if fav else "Favorite", lambda: self._fav(m, not fav), grow=1)

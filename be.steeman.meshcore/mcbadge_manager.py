@@ -47,6 +47,7 @@ import mcbadge_store     # noqa: F401
 import mcbadge_clock
 import mcbadge_scope
 import mcbadge_trace
+import mcbadge_geo
 import mcbadge_req      # noqa: F401
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
@@ -1697,7 +1698,7 @@ class MeshCoreManager:
         except Exception:
             h = None
         if h is not None and not self._remember(h):
-            self._note_echo(h)      # one of OUR packets, re-flooded by a repeater
+            self._note_echo(h, pkt)   # one of OUR packets, re-flooded by a repeater
             return
         hops = pkt.path_hash_count()
         if hops:   # this copy travelled through at least one repeater
@@ -2103,13 +2104,34 @@ class MeshCoreManager:
             return False
         return self._mark_delivered(ack)
 
-    def _note_echo(self, h):
+    MAX_OWN_ECHO = 16
+
+    def _note_echo(self, h, pkt=None):
         """We heard one of our own packets come back: a repeater re-flooded it. For a channel
         message that IS the delivery proof (channels have no ack), so stop retrying it. A DM
-        echo proves nothing about the recipient, so those keep waiting for the real ack."""
+        echo proves nothing about the recipient, so those keep waiting for the real ack.
+
+        Every copy that came by another route counts as one more repeat (F-CH-6): "heard 3x"
+        under the message, and the details name the repeaters that first passed it on."""
+        own = getattr(self, "_own_ch", {}).get(h)
+        if own is not None and pkt is not None:
+            channel, msg, routes = own
+            route = bytes(pkt.path or b"")
+            if route not in routes:
+                routes.add(route)
+                msg["echoes"] = len(routes)
+                hs = pkt.path_hash_size() if hasattr(pkt, "path_hash_size") else 1
+                first = route[:hs].hex() if route else ""
+                via = msg.setdefault("echo_via", [])
+                if first and first not in via and len(via) < 6:
+                    via.append(first)
+                self._dirty_channels.add(channel)
+                if msg.get("confirmed"):              # the first echo notifies below
+                    self._notify("message", (channel, msg))
         for rec in self._retries:
             if rec["kind"] == "ch" and rec.get("hash") == h:
                 rec["msg"]["confirmed"] = True
+                self._dirty_channels.add(rec["channel"])
                 self._retries.remove(rec)
                 print("MeshCore: channel message relayed by a repeater")
                 self._notify("message", (rec["channel"], rec["msg"]))
@@ -2567,6 +2589,13 @@ class MeshCoreManager:
             self._remember(rec["hash"])
         except Exception:
             rec["hash"] = None
+        if rec["hash"] is not None:
+            own = getattr(self, "_own_ch", None)
+            if own is None:
+                own = self._own_ch = {}
+            while len(own) >= self.MAX_OWN_ECHO:
+                own.pop(next(iter(own)))
+            own[rec["hash"]] = (rec["channel"], rec["msg"], set())
         self._enqueue_tx(pkt.to_bytes())   # worker transmits in the next RX gap
         rec["sent_ms"] = self._now_ms()
 
@@ -2939,6 +2968,26 @@ class MeshCoreManager:
         the route again with its PATH-return."""
         self._reset_path(pubkey_hex, "forgotten")
         self._notify("contacts", pubkey_hex)
+
+    # --- distance and direction (F-MP-1) ------------------------------------- #
+    def _position_of(self, rec):
+        """(lat, lon) a contact or node advertised; a contact's own copy first."""
+        rec = rec or {}
+        pub = rec.get("pubkey")
+        for r in (rec, self._contacts.get(pub) or {}, self._nodes.get(pub) or {}):
+            if mcbadge_geo.valid(r.get("lat"), r.get("lon")):
+                return (r.get("lat"), r.get("lon"))
+        return (None, None)
+
+    def distance_text(self, rec):
+        """"1.2 km NE" from this badge to a node or contact, or None when either position is
+        unknown (set your own under Settings, Position)."""
+        lat, lon = self._position_of(rec)
+        return mcbadge_geo.describe(self.position(), lat, lon)
+
+    def distance_key(self, rec):
+        lat, lon = self._position_of(rec)
+        return mcbadge_geo.distance_key(self.position(), lat, lon)
 
     # --- this node's position ------------------------------------------------ #
     def position(self):

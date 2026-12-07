@@ -117,8 +117,9 @@ class ChatActivity(Activity):
         when = mcbadge_clock.format_time(m.get("ts"))
         if m.get("incoming"):
             return "%s%s: %s" % (when + " " if when else "", m.get("sender", "?"), m.get("text", ""))
-        return "%sme: %s%s" % (when + " " if when else "", m.get("text", ""),
-                               send_mark(m, self._ok_key()))
+        heard = "" if self.is_dm or not m.get("echoes") else " %dx" % m["echoes"]
+        return "%sme: %s%s%s" % (when + " " if when else "", m.get("text", ""),
+                                 send_mark(m, self._ok_key()), heard)
 
     def _render(self):
         mgr = MeshCoreManager.get_instance()
@@ -248,7 +249,15 @@ class ChatActivity(Activity):
             if m.get("failed"):
                 lines.append("Not delivered.")
             elif m.get(self._ok_key()):
-                lines.append("Delivered." if self.is_dm else "Relayed by a repeater.")
+                if self.is_dm:
+                    lines.append("Delivered.")
+                else:
+                    n = m.get("echoes") or 1
+                    lines.append("Heard back %d time%s (repeated by the mesh)." % (n, "" if n == 1 else "s"))
+                    first = [mgr.name_by_prefix(x, include_self=False) or x
+                             for x in (m.get("echo_via") or [])]
+                    if first:
+                        lines.append("First repeater: " + ", ".join(first))
             else:
                 lines.append("Waiting for confirmation..." if self.is_dm else "Sent.")
         actions = []

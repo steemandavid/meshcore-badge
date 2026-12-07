@@ -24,6 +24,11 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   first. A contact's details (MENU, or a long press on it) show its key, route and signal; set its
   route by hand ("72b5,8454", nearest repeater first) and ping it: a TRACE out to its last
   repeater and back, with the SNR of every hop.
+- **Distance and direction** — with your own position set, contacts and discovered nodes that
+  advertise a position show how far away they are and which way ("1.2 km NE"); Discovered can be
+  sorted by distance.
+- **Repeats of your channel messages** — "✓ 3x" when your message was heard back by three routes;
+  the details name the repeaters that first passed it on.
 - **Public `#` channels** — send/receive group messages, interoperable with the MeshCore apps.
 - **Private channels** — a new key generated on the badge, a key in hex or base64, or a
   `meshcore://channel/add` link; share a channel as a QR code.
@@ -146,6 +151,7 @@ be.steeman.meshcore/          # the app payload — exactly what ships in the .m
   mcbadge_manager.py        # radio owner + background service (singleton)
   mcbadge_scope.py          # flood scope: region keys and transport codes
   mcbadge_trace.py          # routes typed by hand, TRACE (ping a route, SNR per hop)
+  mcbadge_geo.py            # distance and direction between positions
   mcbadge_req.py            # requests to repeaters and room servers (login, status, telemetry, neighbours)
   mcbadge_packet.py         # packet parse/serialize
   mcbadge_channel.py        # group-channel codec (AES-128 + HMAC)
