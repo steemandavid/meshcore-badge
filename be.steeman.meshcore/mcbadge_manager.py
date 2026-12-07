@@ -317,7 +317,7 @@ class MeshCoreManager:
         self._tx_holds = 0                       # times the head packet waited for a silent chip
         self._worker_running = False
         self._last_rx_check_ms = 0               # RX watchdog: last chip-mode check
-        self._last_reinit_ms = 0                 # RX watchdog: last full re-init (rate limit)
+        self._last_reinit_ms = None              # RX watchdog: last full re-init (rate limit)
         self._reinit_backoff_ms = REINIT_BACKOFF_MS   # grows while re-inits keep failing
         self._rx_bad = 0                         # consecutive not-in-RX watchdog checks
         self._count = 0
@@ -1699,7 +1699,10 @@ class MeshCoreManager:
         import time
         if self._bringup_in_progress:
             return      # another thread is mid bring-up; the watchdog will look again
-        if time.ticks_diff(now, self._last_reinit_ms) < self._reinit_backoff_ms:
+        # (None = no re-init yet, or "hurry": 0 was a real tick value, and between days 6.2
+        # and 12.4 of uptime ticks_diff(now, 0) is negative, which blocked every re-init)
+        if (self._last_reinit_ms is not None
+                and time.ticks_diff(now, self._last_reinit_ms) < self._reinit_backoff_ms):
             return
         self._last_reinit_ms = now
         self._rx_bad = 0
@@ -1805,6 +1808,7 @@ class MeshCoreManager:
                         if self._dirty_history:
                             self._flush_dirty_history()
                         self._flush_channels()
+                        self._flush_server_names()
                         self._maybe_auto_advert()
                         self._maybe_apply_retention()
                         time.sleep(0.02)   # portable (MicroPython + CPython)
@@ -1822,6 +1826,7 @@ class MeshCoreManager:
             try:
                 self._flush_dirty_history()   # persist anything pending as the worker exits
                 self._flush_channels()
+                self._flush_server_names(force=True)
             except Exception as e:
                 print("MeshCoreManager: final flush:", repr(e))
             if self._running:
@@ -1995,8 +2000,8 @@ class MeshCoreManager:
 
         The packet-hash de-dup above cannot catch a resend: a resend is deliberately a
         different packet (that is the only way the mesh will re-flood it), so without this
-        the same message would appear twice in the chat. A DM's attempts all carry the same
-        timestamp (window=0). A channel's attempts step it by one (ts, ts+1, ts+2), so a
+        the same message would appear twice in the chat. A DM's attempts carry the same
+        timestamp, its second round one second more (window=1). A channel's attempts step it by one (ts, ts+1, ts+2), so a
         small window catches those while still letting someone genuinely repeat themselves
         a few seconds later."""
         prev = self._recent.get(key)
@@ -2034,6 +2039,21 @@ class MeshCoreManager:
             return
         if not ADV_TYPE_CHAT <= adv.get("type", 0) <= ADV_TYPE_SENSOR:
             return       # not one of the four node types: a packet that arrived damaged
+        # An advert that is not newer than the last one of this node is an old one played back
+        # (or a node whose clock went back): it still counts as "heard", but its name,
+        # position and time change nothing. The firmware drops such adverts the same way.
+        last = (self._nodes.get(adv["pubkey"]) or {}).get("timestamp")
+        c_last = (self._contacts.get(adv["pubkey"]) or {}).get("advert_ts")
+        if c_last is not None and (last is None or c_last > last):
+            last = c_last
+        now = self.now_s()
+        future = now is not None and adv["timestamp"] > now + 3600
+        if future or (last is not None and adv["timestamp"] <= last):
+            # (A time far ahead would make every later genuine advert look old: refused too.)
+            self._heard_again(adv["pubkey"], rssi, snr, hops)
+            print("MeshCore: advert of %s %s: only marked heard" % (
+                adv["id"], "from the future" if future else "not newer than the last one"))
+            return
         name = adv.get("name") or ""
         if "\\x" in name or any(ord(c) < 32 for c in name):
             name = ""   # undecodable bytes are not a name
@@ -2079,16 +2099,46 @@ class MeshCoreManager:
             c["lat"] = adv.get("lat")
             c["lon"] = adv.get("lon")
             c["advert_ts"] = adv.get("timestamp")
-            # a contact's name tracks its advertised name (same pubkey) -> auto-rename on change
+            # A contact's name follows its advertised name, but only once the advert's
+            # signature checks out: anyone can send an advert with a contact's public key.
+            # Checking takes seconds, so it runs as a job; renames are rare.
             new_name = adv.get("name")
             if new_name and new_name != c.get("name"):
-                print("MeshCore: contact %s renamed '%s' -> '%s'" % (
-                    adv["pubkey"][:8], c.get("name"), new_name))
-                c["name"] = new_name
-                self._save_contacts()   # persist the new name
+                self._spawn(self._verified_rename, (adv["pubkey"], new_name, bytes(pkt.payload)),
+                            "advert check")
         print("MeshCore node: %s (%s) id=%s hops=%s %s [UNVERIFIED]" % (
             node.get("name") or "?", adv.get("type_name"), node.get("id"), hops, meta))
         self._notify("node", node)
+
+    def _heard_again(self, pubkey_hex, rssi, snr, hops):
+        """A node was heard: signal and last-heard, nothing else."""
+        self._seq += 1
+        for table in (self._nodes, self._contacts):
+            n = table.get(pubkey_hex)
+            if n is not None:
+                n["rssi"], n["snr"], n["hops"] = rssi, snr, hops
+                n["seq"], n["heard_ms"] = self._seq, self._now_ms()
+
+    def _verified_rename(self, pubkey_hex, new_name, payload):
+        """Rename a contact to the name in its advert, if the advert's signature is valid."""
+        try:
+            pub = bytes(payload[0:32])
+            ts = int.from_bytes(payload[32:36], "little")
+            msg = advert_signed_message(pub, ts, payload[100:])
+            if not mcbadge_crypto.verify(pub, bytes(payload[36:100]), msg):
+                print("MeshCore: advert renaming %s to '%s' has a bad signature: ignored"
+                      % (pubkey_hex[:8], new_name))
+                return
+        except Exception as e:
+            print("MeshCore: advert check error:", repr(e))
+            return
+        c = self._contacts.get(pubkey_hex)
+        if c is None or c.get("name") == new_name:
+            return
+        print("MeshCore: contact %s renamed '%s' -> '%s'" % (pubkey_hex[:8], c.get("name"), new_name))
+        c["name"] = new_name
+        self._save_contacts()
+        self._notify("contacts", pubkey_hex)
 
     def _evict_oldest_node(self):
         """Drop the least-recently-heard learned companion to bound RAM. Contacts keep their
@@ -2199,7 +2249,7 @@ class MeshCoreManager:
         self._note_route(msg, pkt)
         # A resend must still be ACKED -- they are resending precisely because our ack was
         # lost -- but it must not show up in the chat a second time.
-        dup = self._dup_message(("dm", pub_hex, got["text"]), msg["ts"])
+        dup = self._dup_message(("dm", pub_hex, got["text"]), msg["ts"], window=1)
         if dup:
             print("MeshCore DM <%s>: (resend, already shown -- re-acking)" % name)
         else:
@@ -2437,6 +2487,11 @@ class MeshCoreManager:
                     # contact teaches us the new route with its next PATH return.
                     self._reset_path(rec["pubkey"])
                     rec["attempt"] = 0
+                    # The attempt counter starts again, so with the same timestamp this round
+                    # would send the first round's packets byte for byte, and every repeater
+                    # that saw them drops them. One second later makes them new; a receiver
+                    # still shows it once (DMs are de-duplicated with a 1 s window).
+                    rec["ts"] += 1
                 else:
                     rec["attempt"] += 1
                 msg["attempt"] = rec["attempt"]
@@ -2604,7 +2659,12 @@ class MeshCoreManager:
         t = (node or {}).get("heard_ms")
         if t is None:
             return None
-        return max(0, MeshCoreManager._now_ms() - t) // 1000
+        try:
+            import time
+            d = time.ticks_diff(MeshCoreManager._now_ms(), t)    # also across the ticks wrap
+        except Exception:
+            d = MeshCoreManager._now_ms() - t
+        return max(0, d) // 1000
 
     def add_contact(self, pubkey_hex, name=None, node_type=ADV_TYPE_CHAT):
         """Add a learned companion (or explicit pubkey) to the saved contact list."""
@@ -2929,7 +2989,7 @@ class MeshCoreManager:
             # Tell the watchdog now rather than on its next round, without waiting out a
             # back-off grown by earlier failures: a queued packet is waiting for this radio.
             self._rx_bad = max(self._rx_bad, 1)
-            self._last_reinit_ms = 0
+            self._last_reinit_ms = None
             return False
         ok = False
         self._radio_lock.acquire()
@@ -3894,9 +3954,20 @@ class MeshCoreManager:
         names[pubkey_hex] = name
         while len(names) > self.MAX_SERVER_NAMES:
             names.pop(next(iter(names)))
+        # written by the worker at most once a minute (_flush_server_names): adverts are
+        # untrusted, and each new name would otherwise rewrite the preferences file
+        self._server_names_dirty = True
+
+    def _flush_server_names(self, force=False):
+        if not getattr(self, "_server_names_dirty", False):
+            return
+        if not force and (self._ms_since(getattr(self, "_server_names_ms", None)) or 10 ** 9) < 60000:
+            return
+        self._server_names_dirty = False
+        self._server_names_ms = self._now_ms()
         try:
             with _PrefsEdit() as (_, ed):
-                ed.put_dict("server_names", names)
+                ed.put_dict("server_names", dict(self._server_names()))
         except Exception as e:
             print("MeshCore: server names not saved:", repr(e))
 

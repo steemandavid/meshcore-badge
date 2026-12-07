@@ -78,10 +78,11 @@ def test_retry_tick_walks_the_rounds():
     old = mm.DM_MAX_SENDS
     msg = {"text": "hi"}
     rec = {"kind": "dm", "pubkey": pub, "msg": msg, "attempt": 3, "direct": True,
-           "sent_ms": mm.MeshCoreManager._now_ms() - 99999, "acks": []}
+           "sent_ms": mm.MeshCoreManager._now_ms() - 99999, "acks": [], "ts": 1000}
     m._retries.append(rec)
     m._retry_tick()
     _assert(sent == [(0, False)], sent)             # route cleared, round restarts as flood
+    _assert(rec["ts"] == 1001, "round 2 is new to the repeaters: one second later")
     _assert(m._contacts[pub]["path"] is None and rec in m._retries)
     # the flood round runs out of attempts -> failed, not resent
     for attempt in (0, 1, 2, 3):
@@ -307,7 +308,7 @@ def test_radio_that_never_brought_up_is_retried():
         m._rx_watchdog()
         _assert(m._reinit_count == 1, "must stay rate limited")
         m._bringup_in_progress = True         # and must not stack on a running bring-up
-        m._last_reinit_ms = 0
+        m._last_reinit_ms = None
         m._rx_watchdog()
         _assert(m._reinit_count == 1)
     finally:
@@ -348,7 +349,7 @@ def test_no_transmit_to_a_silent_chip():
         _assert(m._transmit(b"\x15\x00abc") is False)
         _assert(r.sent == [], "a packet was handed to a chip that does not answer")
         _assert(m.radio_status()["silent_tx"] == 1)
-        _assert(m._last_reinit_ms == 0, "the watchdog should not wait out its back-off now")
+        _assert(m._last_reinit_ms is None, "the watchdog should not wait out its back-off now")
         _assert(not m._radio_lock.locked(), "the radio lock must be released on that path")
         r2 = SilentRadio(0x52)
         m._radio = r2
@@ -519,6 +520,34 @@ def test_uptime_survives_the_ticks_wrap():
     finally:
         time.ticks_diff = real_diff
     print("uptime past the ticks wrap: ok")
+
+
+
+def test_adverts_cannot_rename_without_a_signature():
+    import struct
+    import mcbadge_advert as ma
+    import mcbadge_crypto as mc
+    from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len, ROUTE_TYPE_FLOOD,
+                                PAYLOAD_TYPE_ADVERT)
+    pub, prv = mc.generate_keypair(seed=bytes([21] * 32))
+
+    def advert(ts, name, good=True):
+        app = ma.build_advert_appdata(ma.ADV_TYPE_CHAT, name)
+        sig = mc.sign(prv, ma.advert_signed_message(pub, ts, app)) if good else bytes(64)
+        payload = ma.assemble_advert_payload(pub, ts, sig, app)
+        return MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_ADVERT),
+                              encode_path_len(0), b"", payload).to_bytes()
+    m = _fresh()
+    m._spawn = lambda fn, args=(), what="": fn(*args)        # run the check right here
+    _assert(m.add_contact(pub.hex(), "amy")[0])
+    m._ingest(advert(1796626000, "mallory", good=False), rssi=-60, snr=10)
+    _assert(m.get_contact(pub.hex())["name"] == "amy", "a forged advert renamed a contact")
+    m._ingest(advert(1796626100, "amy2"), rssi=-60, snr=10)
+    _assert(m.get_contact(pub.hex())["name"] == "amy2", "a signed advert renames it")
+    m._dup_hashes = [] if hasattr(m, "_dup_hashes") else None
+    m._ingest(advert(1796626050, "old name"), rssi=-61, snr=9)  # older than the last one
+    _assert(m.get_contact(pub.hex())["name"] == "amy2")
+    print("adverts cannot rename without a signature: ok")
 
 
 if __name__ == "__main__":

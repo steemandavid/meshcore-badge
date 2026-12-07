@@ -125,9 +125,12 @@ def test_repeater_names_survive_a_reboot():
     chat = bytes.fromhex("72b6") + bytes(30)
     m._ingest(advert(rep, ADV_TYPE_REPEATER | ADV_NAME_MASK, b"BE-DDR-ON4BDS"), rssi=-60, snr=10)
     m._ingest(advert(chat, ADV_TYPE_CHAT | ADV_NAME_MASK, b"someone"), rssi=-60, snr=10)
+    _assert(_stored("server_names") is None, "not written per advert: the worker batches it")
+    m._flush_server_names(force=True)
     _assert(_stored("server_names") == {rep.hex(): "BE-DDR-ON4BDS"}, _stored("server_names"))
     writes = dict(FILES)
     m._keep_server_name(rep.hex(), "BE-DDR-ON4BDS")
+    m._flush_server_names(force=True)
     _assert(FILES == writes, "the same name again is no flash write")
     M._instance = None                      # rebooted: the node list is empty again
     m2 = M.get_instance()
@@ -136,6 +139,7 @@ def test_repeater_names_survive_a_reboot():
     # bounded
     for i in range(M.MAX_SERVER_NAMES + 5):
         m2._keep_server_name("%064x" % i, "r%d" % i)
+    m2._flush_server_names(force=True)
     _assert(len(_stored("server_names")) == M.MAX_SERVER_NAMES)
     _assert(rep.hex() not in _stored("server_names"), "the oldest name goes first")
     print("repeater names survive a reboot: ok")
