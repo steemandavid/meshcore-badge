@@ -55,6 +55,38 @@ def test_bond_order_survives_a_restart():
     print("bond order survives a restart: ok")
 
 
+
+def test_a_write_just_before_the_pairing_is_kept():
+    class _Ble:
+        value = b""
+        def gatts_read(self, h):
+            return self.value
+    class _Comp:
+        def __init__(self):
+            self.got, self.connected = [], None
+        def feed(self, f):
+            self.got.append(f)
+        def set_connected(self, on):
+            self.connected = on
+    t = _transport(_Store())
+    t.ble, t.c, t.rx = _Ble(), _Comp(), 7
+    t.refused, t._early, t._note, t._advertise = 0, [], (lambda *a: None), (lambda: None)
+    b._ticks = lambda: 0                              # no ticks_ms on the desktop
+    t._irq(b._IRQ_CENTRAL_CONNECT, (1, 0, b"x"))
+    t.ble.value = b"\x01app"
+    t._irq(b._IRQ_GATTS_WRITE, (1, 7))                 # before ENCRYPTION_UPDATE
+    _assert(t.c.got == [] and t.refused == 0)
+    t._irq(b._IRQ_ENCRYPTION_UPDATE, (1, True, True, True, 16))
+    _assert(t.c.got == [b"\x01app"] and t.c.connected, t.c.got)
+    # never confirmed: dropped and counted
+    t._irq(b._IRQ_CENTRAL_DISCONNECT, (1, 0, b"x"))
+    t._irq(b._IRQ_CENTRAL_CONNECT, (1, 0, b"x"))
+    t._irq(b._IRQ_GATTS_WRITE, (1, 7))
+    t._irq(b._IRQ_CENTRAL_DISCONNECT, (1, 0, b"x"))
+    _assert(t.c.got == [b"\x01app"] and t.refused == 1, (t.c.got, t.refused))
+    print("a write just before the pairing is kept: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

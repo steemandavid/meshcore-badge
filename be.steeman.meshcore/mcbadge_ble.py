@@ -97,6 +97,7 @@ class BleTransport:
         self._kick = False
         self._conn_ms = 0
         self.refused = 0
+        self._early = []        # writes that arrived just before the pairing was confirmed
         self._notes = []               # IRQ messages, printed by pump: no output inside the stack
         self._load_bonds()
         if bluetooth is None:
@@ -156,6 +157,7 @@ class BleTransport:
             self.encrypted = self.paired = False
             self._pending = None
             self._kick = False
+            self._early = []
             self._conn_ms = _ticks()
             self._note("phone connected")
         elif event == _IRQ_CENTRAL_DISCONNECT:
@@ -163,6 +165,8 @@ class BleTransport:
             self.encrypted = self.paired = False
             self._pending = None
             self._kick = False
+            self.refused += len(self._early)   # never confirmed: never handled
+            self._early = []
             self.c.set_connected(False)
             self._note("phone disconnected")
             self._advertise()
@@ -172,6 +176,12 @@ class BleTransport:
                 data = self.ble.gatts_read(self.rx)
                 if self.paired:
                     self.c.feed(data)
+                elif len(self._early) < 4:
+                    # A bonded phone writes the moment the link is encrypted, and NimBLE can
+                    # hand us that write before the ENCRYPTION_UPDATE event: held until the
+                    # pairing is confirmed (the app's first command was lost, and it then
+                    # waited forever for its answer). Dropped if it never is.
+                    self._early.append(bytes(data))
                 else:
                     self.refused += 1          # not paired with the PIN: ignored
         elif event == _IRQ_MTU_EXCHANGED:
@@ -182,6 +192,9 @@ class BleTransport:
             self.paired = bool(encrypted and authenticated)
             if self.paired:
                 self.c.set_connected(True)
+                early, self._early = self._early, []
+                for frame in early:
+                    self.c.feed(frame)
             elif encrypted:
                 self._kick = True              # encrypted without the PIN: not ours
             self._note("encrypted=%s authenticated=%s bonded=%s" % (encrypted, authenticated, bonded))
