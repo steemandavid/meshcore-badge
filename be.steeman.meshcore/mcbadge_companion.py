@@ -17,6 +17,9 @@ rules stay as they are on the badge).
 import struct
 
 import mcbadge_channel
+import mcbadge_scope
+
+mcbadge_scope_key = mcbadge_scope.region_key
 
 # commands (app -> badge)
 CMD_APP_START = 1
@@ -48,6 +51,15 @@ CMD_SIGN_FINISH = 35
 CMD_SET_DEVICE_PIN = 37
 CMD_GET_ADVERT_PATH = 42
 CMD_SET_FLOOD_SCOPE_KEY = 54
+CMD_SET_PATH_HASH_MODE = 61
+CMD_SET_TUNING_PARAMS = 21
+CMD_SET_OTHER_PARAMS = 38
+CMD_GET_TUNING_PARAMS = 43
+CMD_SET_AUTOADD_CONFIG = 58
+CMD_GET_AUTOADD_CONFIG = 59
+CMD_GET_ALLOWED_REPEAT_FREQ = 60
+CMD_SET_DEFAULT_FLOOD_SCOPE = 63
+CMD_GET_DEFAULT_FLOOD_SCOPE = 64
 CMD_FACTORY_RESET = 51
 
 # answers and pushes (badge -> app)
@@ -69,6 +81,10 @@ RESP_CONTACT_MSG_RECV_V3 = 16
 RESP_CHANNEL_MSG_RECV_V3 = 17
 RESP_CHANNEL_INFO = 18
 RESP_ADVERT_PATH = 22
+RESP_TUNING_PARAMS = 23
+RESP_AUTOADD_CONFIG = 25
+RESP_ALLOWED_REPEAT_FREQ = 26
+RESP_DEFAULT_FLOOD_SCOPE = 28
 PUSH_ADVERT = 0x80
 PUSH_PATH_UPDATED = 0x81
 PUSH_SEND_CONFIRMED = 0x82
@@ -296,6 +312,54 @@ class Companion:
             self._ok() if name and m.set_nickname(name) is not False else self._err(ERR_ILLEGAL_ARG)
         elif cmd == CMD_SET_ADVERT_LATLON and n >= 9:
             self._set_position(f)
+        elif cmd == CMD_SET_OTHER_PARAMS and n >= 2:
+            # manual add (acted on: automatic contacts off, or on for nodes up to 5 hops),
+            # telemetry modes and multi-acks (kept), advert location policy (acted on)
+            hops = m.get_setting("auto_add_hops")
+            if f[1]:
+                m.set_setting("auto_add_hops", 0)
+            elif not hops:
+                m.set_setting("auto_add_hops", 5)
+            if n >= 3:
+                m.set_phone_opts(telemetry=f[2])
+            if n >= 4:
+                m.set_setting("advert_position", f[3] != 0)
+            if n >= 5:
+                m.set_phone_opts(multi_acks=f[4])
+            self._ok()
+        elif cmd == CMD_SET_TUNING_PARAMS and n >= 9:
+            rx, af = struct.unpack("<II", bytes(f[1:9]))
+            self._ok() if m.set_phone_opts(rx_delay=rx, airtime=af) else self._err(ERR_BAD_STATE)
+        elif cmd == CMD_GET_TUNING_PARAMS:
+            self._write(struct.pack("<BII", RESP_TUNING_PARAMS, m.phone_opt("rx_delay"),
+                                    m.phone_opt("airtime", 1000)))
+        elif cmd == CMD_SET_AUTOADD_CONFIG and n >= 2:
+            ok = m.set_phone_opts(autoadd=f[1], autoadd_hops=min(f[2], 64) if n >= 3 else 0)
+            self._ok() if ok else self._err(ERR_BAD_STATE)
+        elif cmd == CMD_GET_AUTOADD_CONFIG:
+            self._write(bytes([RESP_AUTOADD_CONFIG, m.phone_opt("autoadd") & 0xFF,
+                               m.phone_opt("autoadd_hops") & 0xFF]))
+        elif cmd == CMD_GET_ALLOWED_REPEAT_FREQ:
+            self._write(bytes([RESP_ALLOWED_REPEAT_FREQ]))      # a badge never repeats
+        elif cmd == CMD_SET_DEFAULT_FLOOD_SCOPE:
+            # the badge's own flood scope setting: a public region by name (its key must be
+            # the one the name gives: private regions are not supported)
+            name = _cstr(bytes(f[1:32])) if n >= 1 + 31 + 16 else ""
+            if name and mcbadge_scope_key(name) != bytes(f[32:48]):
+                self._err(ERR_ILLEGAL_ARG)
+            else:
+                ok, _ = m.set_setting("flood_scope", name)
+                self._ok() if ok else self._err(ERR_ILLEGAL_ARG)
+        elif cmd == CMD_GET_DEFAULT_FLOOD_SCOPE:
+            name = m.get_setting("flood_scope") or ""
+            if name:
+                self._write(bytes([RESP_DEFAULT_FLOOD_SCOPE]) + _pad(name.encode(), 31) +
+                            mcbadge_scope_key(name))
+            else:
+                self._write(bytes([RESP_DEFAULT_FLOOD_SCOPE]))
+        elif cmd == CMD_SET_PATH_HASH_MODE and n >= 3 and f[1] == 0:
+            ok, _ = m.set_setting("path_hash_mode", f[2])     # 0..2, as the firmware
+            self._ok() if ok else self._err(ERR_ILLEGAL_ARG)
         elif cmd == CMD_SET_FLOOD_SCOPE_KEY and n >= 2 and f[1] in (0, 1):
             # 0: the scope key that follows (none: back to the badge's own), 1: unscoped
             if f[1] == 1:
@@ -340,6 +404,12 @@ class Companion:
             print("MeshCore companion: unsupported command %d (%d bytes)" % (cmd, n))
             self._err(ERR_UNSUPPORTED)
 
+    def _hash_mode(self):
+        try:
+            return int(self.m.get_setting("path_hash_mode")) & 3
+        except Exception:
+            return 0
+
     def _max_contacts(self):
         try:
             return int(self.m.get_setting("max_contacts"))
@@ -356,7 +426,8 @@ class Companion:
         return (struct.pack("<BBBBI", RESP_DEVICE_INFO, FIRMWARE_VER_CODE, min(255, self._max_contacts() // 2),
                             MAX_CHANNELS, self.pin & 0xFFFFFFFF) +
                 _pad(BUILD_DATE.encode(), 12) + _pad(MANUFACTURER.encode(), 40) +
-                _pad(("badge-" + self._app_version()).encode(), 20) + bytes([0, 0]))
+                _pad(("badge-" + self._app_version()).encode(), 20) +
+                bytes([0, self._hash_mode()]))       # client repeat: never; path hash mode
 
     def _app_version(self):
         """The version in MANIFEST.JSON next to this module."""
@@ -376,7 +447,9 @@ class Companion:
         manual = 0 if m.get_setting("auto_add_hops") else 1
         return (struct.pack("<BBBB", RESP_SELF_INFO, ADV_TYPE_CHAT, int(r.get("power") or 0), 22) +
                 _pad(pub, 32) + struct.pack("<ii", _e6(pos[0]), _e6(pos[1])) +
-                bytes([0, 1 if m.position() else 0, 0, manual]) +
+                bytes([m.phone_opt("multi_acks") & 0xFF,
+                       1 if m.get_setting("advert_position") else 0,
+                       m.phone_opt("telemetry") & 0xFF, manual]) +
                 struct.pack("<IIBB", int(round(float(r.get("freq") or 0) * 1000)),
                             int(round(float(r.get("bw") or 0) * 1000)),
                             int(r.get("sf") or 0), int(r.get("cr") or 0)) +

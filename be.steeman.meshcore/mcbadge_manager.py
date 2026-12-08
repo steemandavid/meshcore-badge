@@ -931,7 +931,7 @@ class MeshCoreManager:
             return (False, "no identity -- generate one first")
         try:
             ts = self.now_s() or mcbadge_clock.wall_s()
-            pos = self.position()
+            pos = self.position() if self.get_setting("advert_position") else None
             app_data = build_advert_appdata(ADV_TYPE_CHAT, self.nickname(),
                                             lat=pos[0] if pos else None,
                                             lon=pos[1] if pos else None)
@@ -948,7 +948,7 @@ class MeshCoreManager:
             return (False, "radio not ready")
         route = ROUTE_TYPE_FLOOD if flood else ROUTE_TYPE_DIRECT
         pkt = MeshCorePacket(make_header(route, PAYLOAD_TYPE_ADVERT),
-                             encode_path_len(0), b"", payload)
+                             self._flood_len() if flood else encode_path_len(0), b"", payload)
         try:
             self._remember(pkt.packet_hash())  # ignore the repeater's echo of our advert
         except Exception:
@@ -1556,6 +1556,27 @@ class MeshCoreManager:
         delay = TX_DELAY_MIN_MS + (self._rand_byte() * span) // 255
         raw = mcbadge_scope.scope_raw(bytes(raw), self._scope_key(scope))
         self._tx_queue.append((raw, self._now_ms() + delay))
+
+    # Phone-app settings the badge keeps and reports back but does not act on (tuning,
+    # telemetry modes, multi-acks, the auto-add type filter): the app's settings screens
+    # then work, and say what was set. Kept in the prefs key "phone_opts".
+    def phone_opt(self, key, default=0):
+        try:
+            return int((self._prefs().get_dict("phone_opts", {}) or {}).get(key, default))
+        except Exception:
+            return default
+
+    def set_phone_opts(self, **values):
+        try:
+            with _PrefsEdit() as (p, ed):
+                opts = dict(p.get_dict("phone_opts", {}) or {})
+                for k, v in values.items():
+                    opts[k] = int(v) & 0xFFFFFFFF
+                ed.put_dict("phone_opts", opts)
+            return True
+        except Exception as e:
+            print("MeshCore: phone settings not saved:", repr(e))
+            return False
 
     def set_phone_scope(self, key):
         """The phone app's flood scope while it is connected (CMD_SET_FLOOD_SCOPE_KEY): a
@@ -2422,7 +2443,7 @@ class MeshCoreManager:
         payload = mcbadge_dm.build_path_ack(secret, got["src_hash"], pub[0],
                                              pkt.path, pkt.path_len_raw, ack6)
         out = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_PATH),
-                             encode_path_len(0), b"", payload)
+                             self._flood_len(), b"", payload)
         try:
             self._remember(out.packet_hash())   # de-dupe the repeater's echo of our ack
         except Exception:
@@ -2490,13 +2511,20 @@ class MeshCoreManager:
               % (contact.get("name") or pubkey_hex[:2], why))
         self._save_contacts()
 
-    @staticmethod
-    def _route(contact):
+    def _flood_len(self):
+        """The path length byte of a flood we start: no hops yet, and the hash size (1..3
+        bytes) the repeaters are to add per hop (path_hash_mode, as the firmware)."""
+        try:
+            return encode_path_len(0, int(self.get_setting("path_hash_mode")) + 1)
+        except Exception:
+            return encode_path_len(0)
+
+    def _route(self, contact):
         """(route_type, path_len_raw, path) for a packet to this contact."""
         path = (contact or {}).get("path")
         if path:
             return (ROUTE_TYPE_DIRECT, (contact.get("path_raw") or len(path)), path)
-        return (ROUTE_TYPE_FLOOD, encode_path_len(0), b"")
+        return (ROUTE_TYPE_FLOOD, self._flood_len(), b"")
 
     def _handle_ack(self, pkt):
         """A bare ACK packet (direct-routed) -> mark the matching sent DM delivered."""
@@ -3024,7 +3052,7 @@ class MeshCoreManager:
         payload = encode_group_text(rec["ch"], self.nickname(), rec["text"],
                                     rec["ts"] + rec["attempt"])
         pkt = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT),
-                             encode_path_len(0), b"", payload)
+                             self._flood_len(), b"", payload)
         try:
             rec["hash"] = pkt.packet_hash()
             self._remember(rec["hash"])
@@ -3783,7 +3811,7 @@ class MeshCoreManager:
         if path:
             route, path_raw = ROUTE_TYPE_DIRECT, (e.get("path_raw") or len(path))
         else:
-            route, path_raw, path = ROUTE_TYPE_FLOOD, encode_path_len(0), b""
+            route, path_raw, path = ROUTE_TYPE_FLOOD, self._flood_len(), b""
         pkt = MeshCorePacket(make_header(route, payload_type), path_raw, path, payload)
         try:
             self._remember(pkt.packet_hash())   # de-dupe a repeater's echo

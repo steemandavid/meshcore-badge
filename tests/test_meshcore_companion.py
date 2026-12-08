@@ -258,6 +258,52 @@ def test_scope_and_advert_path():
     print("scope and advert path: ok")
 
 
+
+def test_path_hash_mode():
+    import mcbadge_manager as mm
+    from mcbadge_packet import encode_path_len
+    mm.reset_desktop_prefs()
+    m, c = _setup()
+    _assert(m._flood_len() == encode_path_len(0, 1), "1-byte hashes by default")
+    _assert(_ask(c, bytes([cp.CMD_SET_PATH_HASH_MODE, 0, 1])) == [bytes([0])])
+    _assert(m._flood_len() == encode_path_len(0, 2) and m._route(None)[1] == encode_path_len(0, 2))
+    _assert(_ask(c, bytes([cp.CMD_SET_PATH_HASH_MODE, 0, 3])) == [bytes([1, 6])])
+    info = _ask(c, bytes([cp.CMD_DEVICE_QUERY, 3]))[0]
+    _assert(info[-1] == 1, "the device info reports the mode")
+    print("path hash mode: ok")
+
+
+
+def test_settings_screens_of_the_app():
+    import mcbadge_manager as mm
+    import mcbadge_scope
+    mm.reset_desktop_prefs()
+    m, c = _setup()
+    ok = [bytes([0])]
+    # other params: manual add, telemetry, location policy, multi-acks
+    _assert(_ask(c, bytes([cp.CMD_SET_OTHER_PARAMS, 1, 0x15, 0, 1])) == ok)
+    _assert(m.get_setting("auto_add_hops") == 0 and not m.get_setting("advert_position"))
+    info = _ask(c, bytes([cp.CMD_APP_START]) + b"\x03" * 7 + b"test")[0]
+    _assert(info[44:48] == bytes([1, 0, 0x15, 1]), info[44:48])
+    _assert(_ask(c, bytes([cp.CMD_SET_OTHER_PARAMS, 0, 0, 1])) == ok)
+    _assert(m.get_setting("auto_add_hops") == 5 and m.get_setting("advert_position"))
+    # tuning and auto-add: kept and reported
+    _assert(_ask(c, struct.pack("<BII", cp.CMD_SET_TUNING_PARAMS, 0, 1500)) == ok)
+    _assert(_ask(c, bytes([cp.CMD_GET_TUNING_PARAMS])) == [struct.pack("<BII", 23, 0, 1500)])
+    _assert(_ask(c, bytes([cp.CMD_SET_AUTOADD_CONFIG, 3, 2])) == ok)
+    _assert(_ask(c, bytes([cp.CMD_GET_AUTOADD_CONFIG])) == [bytes([25, 3, 2])])
+    _assert(_ask(c, bytes([cp.CMD_GET_ALLOWED_REPEAT_FREQ])) == [bytes([26])])
+    # default flood scope = the badge's flood_scope setting
+    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) == [bytes([28])])
+    key = mcbadge_scope.region_key("be")
+    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"be", 31) + key) == ok)
+    _assert(m.get_setting("flood_scope") == "be")
+    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) == [bytes([28]) + cp._pad(b"be", 31) + key])
+    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"nl", 31) + key) == [bytes([1, 6])])
+    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE])) == ok and m.get_setting("flood_scope") == "")
+    print("settings screens of the app: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

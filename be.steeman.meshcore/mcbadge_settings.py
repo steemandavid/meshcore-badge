@@ -55,6 +55,12 @@ DEFAULTS = {
     # Region floods are scoped to (transport codes), without '#'; "" = unscoped. Repeaters
     # that deny unscoped floods only pass on scoped ones (see mcbadge_scope).
     "flood_scope": (str, ""),
+    # Bytes per hop the repeaters add to the path of our floods, minus one: 0 = 1 byte (as
+    # before), 1 = 2 bytes, 2 = 3 bytes. The phone app sets it (CMD_SET_PATH_HASH_MODE).
+    "path_hash_mode": (int, 0),
+    # Our position goes in our adverts (when one is set); the phone app's "advert location
+    # policy" switches it (CMD_SET_OTHER_PARAMS)
+    "advert_position": (bool, True),
 }
 
 MAX_QUICK_MESSAGES = 12
@@ -73,6 +79,7 @@ _RANGES = {
     "quiet_end": (0, 23),
     "auto_add_hops": (0, 5),
     "companion_pin": (0, 999999),
+    "path_hash_mode": (0, 2),
 }
 
 
