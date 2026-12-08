@@ -310,6 +310,8 @@ class MeshCoreManager:
         self._ble = None
         self._ble_failed = False
         self._ble_low_memory = False
+        self._wifi_held = False     # we hold MicroPythonOS's WiFi busy flag (phone link on)
+        self._wifi_wait = False     # the link waits: WiFi is busy with something right now
         self._ble_mem_note_ms = None
         self._jobs = []                 # work that found no thread of its own (_spawn)
         self._sim_started = False
@@ -1956,7 +1958,8 @@ class MeshCoreManager:
         st = {"on": bool(self.get_setting("companion")), "running": self._ble is not None,
               "connected": False, "paired": False, "app": "", "pin": self.companion_pin(),
               "name": self._companion_name(), "failed": self._ble_failed,
-              "low_memory": self._ble_low_memory}
+              "low_memory": self._ble_low_memory, "wifi_wait": self._wifi_wait,
+              "wifi_held": self._wifi_held}
         if self._ble is not None:
             try:
                 st.update(self._ble.status())
@@ -2000,6 +2003,14 @@ class MeshCoreManager:
                     self._ble_mem_note_ms = self._now_ms()
                     print("MeshCore: phone app link waits for internal RAM (%d bytes free)" % free)
                 return False
+            # Measured 2026-12-08: Bluetooth takes 60.5 KB of internal RAM and a pairing about
+            # 3.7 KB more, and a badge that used WiFi since boot keeps only ~66 KB (the WiFi
+            # driver never gives its memory back). Starting WiFi while Bluetooth is on would
+            # run the internal RAM out: hold the OS's WiFi busy flag for as long as the link is
+            # on, so neither its auto-connect nor the WiFi settings can start it.
+            self._wifi_wait = not self._hold_wifi(True)
+            if self._wifi_wait:
+                return False
             try:
                 if self._companion is None:
                     self._companion = mcbadge_companion.Companion(self, self.companion_pin())
@@ -2009,6 +2020,7 @@ class MeshCoreManager:
             except Exception as e:
                 self._ble_failed = True
                 self._ble = None
+                self._hold_wifi(False)
                 print("MeshCore: phone app link failed to start:", repr(e))
                 return False
         try:
@@ -2025,10 +2037,34 @@ class MeshCoreManager:
                 print("MeshCore: phone app link stop:", repr(e))
             self._ble = None
             print("MeshCore: phone app link off")
+        self._hold_wifi(False)
         if self._companion is not None:
             self._companion.close()
             self._companion = None
 
+    def _hold_wifi(self, on):
+        """Claim (on) or release MicroPythonOS's WiFi busy flag. Claiming touches no hardware:
+        its auto-connect, reconnect, scan, connect and hotspot all check the flag first.
+        Returns False when WiFi is busy with something else right now (try again later)."""
+        try:
+            from mpos.net.wifi_service import WifiService
+        except ImportError:
+            return True                          # the desktop: no OS WiFi
+        if on:
+            if self._wifi_held:
+                return True
+            try:
+                if not WifiService._acquire_busy():
+                    return False
+            except Exception as e:
+                print("MeshCore: WiFi busy flag not claimed:", repr(e))
+                return True
+            self._wifi_held = True
+            return True
+        if self._wifi_held:
+            WifiService.wifi_busy = False
+            self._wifi_held = False
+        return True
     def companion_forget_phones(self):
         """Forget every paired phone (they pair again with the PIN)."""
         if self._ble is not None:

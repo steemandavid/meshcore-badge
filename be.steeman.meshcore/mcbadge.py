@@ -1249,7 +1249,11 @@ class PhoneAppActivity(Activity):
         elif st["failed"]:
             text = "Bluetooth could not start. Turn it off and on again."
         elif not st["running"] and st.get("low_memory"):
-            text = "Waiting for free memory (WiFi on?)..."
+            text = ("Not enough memory for Bluetooth: WiFi was used since the badge started, "
+                    "and it keeps that memory. To use the phone app, forget the saved WiFi "
+                    "networks (Settings, WiFi) and restart the badge.")
+        elif not st["running"] and st.get("wifi_wait"):
+            text = "Waiting for WiFi to finish what it is doing..."
         elif not st["running"]:
             text = "Starting (after the radio is up)..."
         elif st["connected"]:
@@ -1257,6 +1261,8 @@ class PhoneAppActivity(Activity):
                                       (": " + st["app"]) if st["app"] else "")
         else:
             text = "Waiting for a phone."
+        if st["running"] and st.get("wifi_held"):
+            text += "\nWiFi is paused while the phone link is on (not enough memory for both)."
         if st.get("refused") and not st["paired"]:
             text += "\n%d commands ignored: the phone must pair with the PIN." % st["refused"]
         self.state.set_text("%s\nName: %s\nPIN: %06d" % (text, st["name"], st["pin"]))

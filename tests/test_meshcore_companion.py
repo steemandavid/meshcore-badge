@@ -304,6 +304,41 @@ def test_settings_screens_of_the_app():
     print("settings screens of the app: ok")
 
 
+
+def test_wifi_is_held_while_the_link_is_on():
+    import sys, types
+    class WifiService:
+        wifi_busy = False
+        @staticmethod
+        def _acquire_busy():
+            if WifiService.wifi_busy:
+                return False
+            WifiService.wifi_busy = True
+            return True
+    mod = types.ModuleType("mpos.net.wifi_service")
+    mod.WifiService = WifiService
+    saved = {k: sys.modules.get(k) for k in ("mpos", "mpos.net", "mpos.net.wifi_service")}
+    sys.modules["mpos.net.wifi_service"] = mod
+    sys.modules.setdefault("mpos", types.ModuleType("mpos"))
+    sys.modules.setdefault("mpos.net", types.ModuleType("mpos.net"))
+    try:
+        m, c = _setup()
+        WifiService.wifi_busy = True                    # WiFi is scanning, say
+        _assert(not m._hold_wifi(True) and not m._wifi_held, "waits for WiFi")
+        WifiService.wifi_busy = False
+        _assert(m._hold_wifi(True) and WifiService.wifi_busy, "held: the OS cannot start WiFi")
+        _assert(m._hold_wifi(True), "holding twice is fine")
+        m._stop_companion()
+        _assert(not WifiService.wifi_busy and not m._wifi_held, "released with the link")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    print("WiFi is held while the link is on: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
