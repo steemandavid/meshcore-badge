@@ -109,6 +109,16 @@ def check_micropython(appdir):
                 if stripped.startswith("async ") or stripped.startswith("await "):
                     errors += fail("%s:%d uses async/await, which this app does not use on the "
                                    "badge (MicroPythonOS threads instead)" % (name, lineno))
+        # x[::-1] and other stepped slices: MicroPython raises NotImplementedError on bytes and
+        # str (2026-12-08, found only on the badge); a list takes them. Mark a list "# list".
+        tree = ast.parse("".join(lines_), path)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice)
+                    and node.slice.step is not None
+                    and "# list" not in lines_[node.lineno - 1]):
+                errors += fail("%s:%d: a slice with a step fails on bytes and str in MicroPython "
+                               "(use reversed(); mark a list slice with '# list')"
+                               % (name, node.lineno))
     print("checked %d modules for MicroPython gaps" % len([n for n in os.listdir(appdir)
                                                            if n.endswith(".py")]))
     return errors

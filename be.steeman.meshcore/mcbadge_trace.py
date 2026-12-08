@@ -70,7 +70,7 @@ def round_trip(path, hash_size):
     hops = [bytes(path[i:i + hash_size])[:size] for i in range(0, len(path) - hash_size + 1, hash_size)]
     if not hops:
         return (b"", size)
-    visit = hops + hops[-2::-1]
+    visit = hops + hops[-2::-1]  # list
     return (b"".join(visit), size)
 
 

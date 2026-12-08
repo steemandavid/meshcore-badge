@@ -23,6 +23,12 @@ no old bond, does not raise repeat pairing, and the new bond simply overwrites t
 Reconnecting with a bond still works: that looks up our own keys, and the peer's identity keys
 are read by index. Verified on badge #2 with a bare script (2026-12-07).
 
+Android connects from a resolvable private address (RPA) that changes about every 15 minutes,
+and MicroPython's NimBLE does not resolve it to the identity address the bond is stored under:
+our keys were not found, the encryption failed and the phone could not reconnect once its
+address had changed (2026-12-08, the MeshCore app). `_get_secret` resolves an RPA itself with
+the IRKs the phones gave at pairing (Core spec Vol 3 Part H 2.2.2, the "ah" function).
+
 The IRQ handler only queues: frames are handled and sent on the manager's worker thread, in
 `pump`, which is where the radio is driven too.
 """
@@ -31,6 +37,28 @@ try:
     import bluetooth
 except ImportError:          # the desktop: the module loads, a transport cannot be made
     bluetooth = None
+try:
+    import cryptolib as _aes_mod
+except ImportError:
+    try:
+        import ucryptolib as _aes_mod
+    except ImportError:
+        _aes_mod = None      # the desktop: tests give their own AES
+
+_IRK_AT = 41                 # the peer IRK in a stored ble_store_value_sec (NimBLE 1.x layout)
+
+
+def _aes_ecb(key, block):
+    return _aes_mod.aes(key, 1).encrypt(block)
+
+
+def rpa_matches(irk_stored, rpa_be, aes=None):
+    """True when `rpa_be` (6 bytes, most significant first) was made with this IRK (as NimBLE
+    stores it: least significant byte first). ah(k, prand) = e(k, 0..0 || prand) mod 2^24."""
+    if len(rpa_be) != 6 or (rpa_be[0] & 0xC0) != 0x40:
+        return False
+    out = (aes or _aes_ecb)(bytes(reversed(bytes(irk_stored))), bytes(13) + bytes(rpa_be[:3]))
+    return bytes(out[-3:]) == bytes(rpa_be[3:])
 
 _IRQ_CENTRAL_CONNECT = 1
 _IRQ_CENTRAL_DISCONNECT = 2
@@ -143,7 +171,9 @@ class BleTransport:
 
     def status(self):
         return {"connected": self.conn is not None, "paired": self.paired, "refused": self.refused,
-                "mtu": self.mtu, "app": self.c.app_name if self.conn is not None else ""}
+                "mtu": self.mtu, "app": self.c.app_name if self.conn is not None else "",
+                "peer": "%d:%s" % (self.peer[0], ":".join("%02x" % x for x in self.peer[1]))
+                        if getattr(self, "peer", None) else ""}
 
     def _note(self, text):
         if len(self._notes) < 16:
@@ -153,6 +183,9 @@ class BleTransport:
     def _irq(self, event, data):
         if event == _IRQ_CENTRAL_CONNECT:
             self.conn = data[0]
+            # the address the phone connects from: Android uses a random one that changes,
+            # which has to resolve to the address of its bond (see status)
+            self.peer = (data[1], bytes(data[2]))
             self.mtu = 23
             self.encrypted = self.paired = False
             self._pending = None
@@ -214,6 +247,7 @@ class BleTransport:
 
     # --- bonds ----------------------------------------------------------------------- #
     def _set_secret(self, sec_type, key, value):
+        self._rpa_cache = None              # a new or removed bond: resolve again
         k = (sec_type, bytes(key))
         if k in self._secrets:
             self._order.remove(k)
@@ -238,7 +272,36 @@ class BleTransport:
             return None
         if sec_type == _SECRET_PEER:
             return None            # no repeat pairing: see the module docstring
-        return self._secrets.get((sec_type, bytes(key)))
+        key = bytes(key)
+        found = self._secrets.get((sec_type, key))
+        if found is None and len(key) == 7 and key[0] == 1:
+            ident = self._resolve(key)
+            if ident is not None:
+                found = self._secrets.get((sec_type, ident))
+        return found
+
+    def _resolve(self, key):
+        """The stored identity key (type + address, as NimBLE keys it) of a phone that
+        connects from the resolvable private address in `key`, or None."""
+        cache = getattr(self, "_rpa_cache", None)
+        if cache is None:
+            cache = self._rpa_cache = {}
+        if key in cache:
+            return cache[key]
+        rpa_be = bytes(reversed(key[1:]))      # NimBLE keeps addresses least significant first
+        ident = None
+        try:
+            for (t, k), v in self._secrets.items():
+                if t == _SECRET_PEER and len(v) >= _IRK_AT + 16 and k != key:
+                    if rpa_matches(v[_IRK_AT:_IRK_AT + 16], rpa_be, getattr(self, "_aes", None)):
+                        ident = k
+                        break
+        except Exception:
+            ident = None
+        if len(cache) > 16:
+            cache.clear()
+        cache[key] = ident
+        return ident
 
     def _load_bonds(self):
         if self.store is None:
@@ -262,6 +325,7 @@ class BleTransport:
             print("MeshCore BLE: bonds not saved:", repr(e))
 
     def forget_bonds(self):
+        self._rpa_cache = None
         self._secrets = {}
         self._order = []
         if self.store is not None:
