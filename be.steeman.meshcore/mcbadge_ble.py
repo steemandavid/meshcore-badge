@@ -37,19 +37,13 @@ try:
     import bluetooth
 except ImportError:          # the desktop: the module loads, a transport cannot be made
     bluetooth = None
-try:
-    import cryptolib as _aes_mod
-except ImportError:
-    try:
-        import ucryptolib as _aes_mod
-    except ImportError:
-        _aes_mod = None      # the desktop: tests give their own AES
+import mcbadge_channel       # its AES-128-ECB: cryptolib on the badge, pure Python elsewhere
 
 _IRK_AT = 41                 # the peer IRK in a stored ble_store_value_sec (NimBLE 1.x layout)
 
 
 def _aes_ecb(key, block):
-    return _aes_mod.aes(key, 1).encrypt(block)
+    return mcbadge_channel._aes_ecb_encrypt(key, block)
 
 
 def rpa_matches(irk_stored, rpa_be, aes=None):

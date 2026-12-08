@@ -88,16 +88,6 @@ def test_a_write_just_before_the_pairing_is_kept():
 
 
 
-def _desktop_aes(key, block):
-    try:
-        from Crypto.Cipher import AES
-        return AES.new(key, AES.MODE_ECB).encrypt(block)
-    except ImportError:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-        e = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-        return e.update(block) + e.finalize()
-
-
 def test_android_private_address_finds_its_bond():
     # the real bond of David's phone (identity F8:0F:F9:EA:88:57) and the random address it
     # reconnected from on 2026-12-08, 43:61:FF:23:90:83, which MicroPython did not resolve
@@ -105,7 +95,6 @@ def test_android_private_address_finds_its_bond():
     peer = bytes.fromhex("005788eaf90ff800000010000000000000000000000000007c6a027b8e5e5e8b28875223cf92945801a65ed8eda13553100f14dae89f7423ae011edfb99cb873d7d15fbebb1b7e6f7ec50100000000000300000000000000")
     ours = b"our keys for the phone"
     t = _transport(_Store())
-    t._aes = _desktop_aes
     t._set_secret(b._SECRET_PEER, ident, peer)
     t._set_secret(1, ident, ours)
     rpa_key = bytes([1]) + bytes.fromhex("4361ff239083")[::-1]
