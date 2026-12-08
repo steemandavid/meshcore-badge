@@ -72,6 +72,27 @@ def preset_radio(title):
     return {"freq": p[1], "sf": p[2], "bw": p[3], "cr": p[4]}
 
 
+def nearest_bandwidth(khz):
+    """A listed bandwidth within 0.1 kHz of `khz` (the phone sends Hz: 7800, 41700), or None."""
+    for b in BANDWIDTHS:
+        if abs(b - khz) < 0.1:
+            return b
+    return None
+
+
+def matching_preset(radio, prefer=None):
+    """The title of a preset with exactly these freq/sf/bw/cr (`prefer` first), or None."""
+    def same(p):
+        return (abs(p[1] - float(radio["freq"])) < 0.0005 and p[2] == int(radio["sf"])
+                and abs(p[3] - float(radio["bw"])) < 0.01 and p[4] == int(radio["cr"]))
+    if prefer and find_preset(prefer) and same(find_preset(prefer)):
+        return prefer
+    for p in PRESETS:
+        if same(p):
+            return p[0]
+    return None
+
+
 def describe(radio):
     """"869.618MHz / SF8 / BW62.5 / CR8" -- the wording the preset list also uses."""
     return "%sMHz / SF%d / BW%s / CR%d" % (radio["freq"], radio["sf"], radio["bw"], radio["cr"])

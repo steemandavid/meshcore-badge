@@ -412,6 +412,31 @@ class MeshCoreManager:
 
     RADIO_SETTINGS = ("preset", "custom_radio", "tx_power")   # changing one re-tunes the radio
 
+    def set_radio_params(self, freq_mhz, bw_khz, sf, cr):
+        """Tune to these LoRa parameters (the phone app's radio settings). A preset with the
+        same values is selected by name, else they become the custom configuration. Nothing
+        changes (no radio restart) when they are what is in use. Returns (ok, err)."""
+        bw = mcbadge_presets.nearest_bandwidth(float(bw_khz))
+        if bw is None:
+            return (False, "unsupported bandwidth %s kHz" % bw_khz)
+        radio = {"freq": round(float(freq_mhz), 3), "sf": int(sf), "bw": bw, "cr": int(cr)}
+        ok, err = mcbadge_presets.check_radio(radio)
+        if not ok:
+            return (False, err)
+        current = self.get_setting("preset")
+        title = mcbadge_presets.matching_preset(radio, prefer=current)
+        if title is not None:
+            if title == current:
+                return (True, None)
+            return self.set_setting("preset", title)
+        now = self._settings.radio()
+        if current is None and all(now.get(k) == radio[k] for k in radio):
+            return (True, None)
+        ok, err = self.set_setting("custom_radio", radio)
+        if not ok:
+            return (ok, err)
+        return self.set_setting("preset", None)
+
     def check_setting(self, name, value):
         """The reason a value would be refused, or None (nothing is saved)."""
         return self._settings.check(name, value)

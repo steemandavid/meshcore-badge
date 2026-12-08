@@ -29,6 +29,7 @@ CMD_SEND_SELF_ADVERT = 7
 CMD_SET_ADVERT_NAME = 8
 CMD_ADD_UPDATE_CONTACT = 9
 CMD_SYNC_NEXT_MESSAGE = 10
+CMD_SET_RADIO_PARAMS = 11
 CMD_SET_RADIO_TX_POWER = 12
 CMD_RESET_PATH = 13
 CMD_SET_ADVERT_LATLON = 14
@@ -288,6 +289,17 @@ class Companion:
             self._ok() if name and m.set_nickname(name) is not False else self._err(ERR_ILLEGAL_ARG)
         elif cmd == CMD_SET_ADVERT_LATLON and n >= 9:
             self._set_position(f)
+        elif cmd == CMD_SET_RADIO_PARAMS and n >= 11:
+            # as the firmware: freq in kHz, bandwidth in Hz (uint32 LE), SF, CR, then
+            # optionally "client repeat", which a badge does not do
+            freq, bw = struct.unpack("<II", bytes(f[1:9]))
+            if n >= 12 and f[11]:
+                self._err(ERR_ILLEGAL_ARG)
+            else:
+                ok, err = self.m.set_radio_params(freq / 1000.0, bw / 1000.0, f[9], f[10])
+                if not ok:
+                    print("MeshCore companion: radio settings refused:", err)
+                self._ok() if ok else self._err(ERR_ILLEGAL_ARG)
         elif cmd == CMD_SET_RADIO_TX_POWER and n >= 2:
             ok, _ = m.set_setting("tx_power", f[1])
             self._ok() if ok else self._err(ERR_ILLEGAL_ARG)
@@ -300,6 +312,9 @@ class Companion:
         elif cmd == CMD_SET_CHANNEL and n >= 2 + 32 + 16:
             self._set_channel(f[1], _cstr(bytes(f[2:34])), bytes(f[34:50]))
         else:
+            # remembered (newest last), so a phone app's "unsupported command" can be traced
+            self.unsupported = (getattr(self, "unsupported", [])[-9:]) + [(cmd, n)]
+            print("MeshCore companion: unsupported command %d (%d bytes)" % (cmd, n))
             self._err(ERR_UNSUPPORTED)
 
     def _max_contacts(self):

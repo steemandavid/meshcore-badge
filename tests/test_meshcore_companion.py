@@ -209,6 +209,33 @@ def test_names_end_on_a_character():
     print("names end on a character: ok")
 
 
+
+def test_radio_params():
+    import mcbadge_manager as mm
+    mm.reset_desktop_prefs()
+    m, c = _setup()
+    def frame(khz, hz, sf, cr, *rest):
+        return struct.pack("<BIIBB", cp.CMD_SET_RADIO_PARAMS, khz, hz, sf, cr) + bytes(rest)
+    _assert(m.get_setting("preset") == "EU/UK (Narrow)")
+    # the app's "EU/UK (Narrow)": what is in use already, nothing changes
+    _assert(_ask(c, frame(869618, 62500, 8, 8)) == [bytes([0])])
+    _assert(m.get_setting("preset") == "EU/UK (Narrow)")
+    # another preset's values select that preset by name
+    _assert(_ask(c, frame(869618, 62500, 7, 5, 0)) == [bytes([0])])
+    _assert(m.get_setting("preset") in ("Hungary", "Slovakia"), m.get_setting("preset"))
+    # values of no preset: the custom configuration
+    _assert(_ask(c, frame(869500, 125000, 9, 5)) == [bytes([0])])
+    _assert(m.get_setting("preset") is None and m.radio()["sf"] == 9 and m.radio()["bw"] == 125.0)
+    # refused: out of range, odd bandwidth, client repeat
+    _assert(_ask(c, frame(869500, 125000, 13, 5)) == [bytes([1, 6])])
+    _assert(_ask(c, frame(869500, 100000, 9, 5)) == [bytes([1, 6])])
+    _assert(_ask(c, frame(869618, 62500, 8, 8, 1)) == [bytes([1, 6])])
+    _assert(m.get_setting("preset") is None, "a refused command changes nothing")
+    _ask(c, bytes([77, 1, 2]))
+    _assert(c.unsupported[-1] == (77, 3), "an unknown command is remembered")
+    print("radio params: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):
