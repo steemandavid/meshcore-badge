@@ -1,4 +1,4 @@
-# MeshCore Badge for MicroPythonOS
+# MeshCore++ for MicroPythonOS
 
 **This repository is a fork** of [lucid-void/fri3d-meshcore](https://github.com/lucid-void/fri3d-meshcore)
 (v0.6.0, MIT), continued as its own app with the ID **`be.steeman.meshcore`**. It installs next to
@@ -9,7 +9,7 @@ back upstream as pull requests. Maintained by David Steeman.
 A [MeshCore](https://meshcore.io/) LoRa mesh client for the Fri3d Camp 2026 badge
 (ESP32-S3 + Seeed Wio-SX1262), packaged as a [MicroPythonOS](https://micropythonos.com) app with
 the app ID **`be.steeman.meshcore`**, published on [BadgeHub](https://badgehub.eu) as
-**MeshCore Badge**. A tag `vX.Y.Z` publishes a new version (the release workflow; it needs the
+**MeshCore++**. A tag `vX.Y.Z` publishes a new version (the release workflow; it needs the
 repository secret `BADGEHUB_API_TOKEN`).
 
 **Installing from the AppStore fails on MicroPythonOS 0.23.1**, for this app and for others:
@@ -182,7 +182,7 @@ build_mpk.py                # build the .mpk locally (no external deps)
 ## Install
 
 **On the badge:** once this fork is on BadgeHub, open the **AppStore** app and install
-**MeshCore Badge**. Until then, install from source (below). After launching, enable
+**MeshCore++**. Until then, install from source (below). After launching, enable
 **Me → Radio service** (off by default). Only one LoRa app can use the SX1262 at a time — turn
 this off before opening the LoRa Chat app, or the upstream MeshCore app if that is installed too.
 
