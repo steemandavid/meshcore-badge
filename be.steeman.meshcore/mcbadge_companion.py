@@ -46,6 +46,8 @@ CMD_SIGN_START = 33
 CMD_SIGN_DATA = 34
 CMD_SIGN_FINISH = 35
 CMD_SET_DEVICE_PIN = 37
+CMD_GET_ADVERT_PATH = 42
+CMD_SET_FLOOD_SCOPE_KEY = 54
 CMD_FACTORY_RESET = 51
 
 # answers and pushes (badge -> app)
@@ -66,6 +68,7 @@ RESP_DISABLED = 15
 RESP_CONTACT_MSG_RECV_V3 = 16
 RESP_CHANNEL_MSG_RECV_V3 = 17
 RESP_CHANNEL_INFO = 18
+RESP_ADVERT_PATH = 22
 PUSH_ADVERT = 0x80
 PUSH_PATH_UPDATED = 0x81
 PUSH_SEND_CONFIRMED = 0x82
@@ -185,6 +188,10 @@ class Companion:
         self.connected = bool(on)
         if not on:
             self._out = []               # answers for an app that left are of no use
+            try:
+                self.m.set_phone_scope(None)     # the phone's scope was for its session only
+            except Exception:
+                pass
             # app_ver stays: messages queued meanwhile use the layout that app reads
 
     def feed(self, frame):
@@ -289,6 +296,22 @@ class Companion:
             self._ok() if name and m.set_nickname(name) is not False else self._err(ERR_ILLEGAL_ARG)
         elif cmd == CMD_SET_ADVERT_LATLON and n >= 9:
             self._set_position(f)
+        elif cmd == CMD_SET_FLOOD_SCOPE_KEY and n >= 2 and f[1] in (0, 1):
+            # 0: the scope key that follows (none: back to the badge's own), 1: unscoped
+            if f[1] == 1:
+                m.set_phone_scope("-")
+            elif n >= 18 and any(f[2:18]):
+                m.set_phone_scope(bytes(f[2:18]))
+            else:
+                m.set_phone_scope(None)
+            self._ok()
+        elif cmd == CMD_GET_ADVERT_PATH and n >= 2 + 7:
+            found = m.advert_path(bytes(f[2:9]))      # a 7-byte key prefix, as the firmware
+            if found is None:
+                self._err(ERR_NOT_FOUND)
+            else:
+                when, raw, path = found
+                self._write(struct.pack("<BIB", RESP_ADVERT_PATH, int(when) & 0xFFFFFFFF, raw) + path)
         elif cmd == CMD_SET_RADIO_PARAMS and n >= 11:
             # as the firmware: freq in kHz, bandwidth in Hz (uint32 LE), SF, CR, then
             # optionally "client repeat", which a badge does not do

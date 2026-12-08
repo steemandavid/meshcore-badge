@@ -236,6 +236,28 @@ def test_radio_params():
     print("radio params: ok")
 
 
+
+def test_scope_and_advert_path():
+    m, c = _setup()
+    key = bytes(range(1, 17))
+    _assert(_ask(c, bytes([cp.CMD_SET_FLOOD_SCOPE_KEY, 0]) + key) == [bytes([0])])
+    _assert(m._scope_key() == key and m._scope_key("be") == key, "the phone's key wins")
+    _assert(_ask(c, bytes([cp.CMD_SET_FLOOD_SCOPE_KEY, 1])) == [bytes([0])])
+    _assert(m._scope_key("be") is None, "unscoped")
+    _assert(_ask(c, bytes([cp.CMD_SET_FLOOD_SCOPE_KEY, 0])) == [bytes([0])])
+    _assert(m._scope_key("be") is not None and m._scope_key("be") != key, "back to the badge's")
+    _ask(c, bytes([cp.CMD_SET_FLOOD_SCOPE_KEY, 0]) + key)
+    c.set_connected(False)
+    _assert(m._scope_key() != key, "ends with the phone's session")
+    c.set_connected(True)
+    pub = bytes.fromhex(ALICE)
+    _assert(_ask(c, bytes([cp.CMD_GET_ADVERT_PATH, 0]) + pub) == [bytes([1, 2])])
+    m._nodes[ALICE] = {"adv_path": (1700000000, 2, b"\x72\xb5")}
+    out = _ask(c, bytes([cp.CMD_GET_ADVERT_PATH, 0]) + pub)[0]
+    _assert(out == struct.pack("<BIB", cp.RESP_ADVERT_PATH, 1700000000, 2) + b"\x72\xb5", out)
+    print("scope and advert path: ok")
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(list(globals().items())):

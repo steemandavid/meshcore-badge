@@ -1557,10 +1557,28 @@ class MeshCoreManager:
         raw = mcbadge_scope.scope_raw(bytes(raw), self._scope_key(scope))
         self._tx_queue.append((raw, self._now_ms() + delay))
 
+    def set_phone_scope(self, key):
+        """The phone app's flood scope while it is connected (CMD_SET_FLOOD_SCOPE_KEY): a
+        16-byte transport key, "-" for unscoped, or None for the badge's own settings. As in
+        the firmware it wins over every other scope; it ends when the phone disconnects."""
+        self._phone_scope = key
+
+    def advert_path(self, prefix):
+        """(time, raw path length, path) of the last advert heard from the node whose public
+        key starts with `prefix` (bytes), or None."""
+        h = bytes(prefix).hex()
+        for pub, node in self._nodes.items():
+            if pub.startswith(h) and node.get("adv_path"):
+                return node["adv_path"]
+        return None
+
     def _scope_key(self, scope=None):
         """The transport key to send a flood with, or None (unscoped). scope: a channel's own
         scope (see channel_scope), "-" for none, or None/"" for the flood_scope setting.
         Cached per name: the key is a SHA-256."""
+        phone = getattr(self, "_phone_scope", None)
+        if phone is not None:
+            return None if phone == "-" else phone
         if scope == "-":
             return None
         name = scope or self.get_setting("flood_scope") or ""
@@ -2138,6 +2156,8 @@ class MeshCoreManager:
         node["hops"] = hops
         node["seq"] = self._seq
         node["heard_ms"] = self._now_ms()
+        # the route the advert came along, for the phone app (CMD_GET_ADVERT_PATH)
+        node["adv_path"] = (self.now_s() or 0, pkt.path_len_raw, bytes(pkt.path))
         self._nodes[adv["pubkey"]] = node
         if new_node and adv["type"] == ADV_TYPE_CHAT and adv["pubkey"] not in self._contacts:
             self._post_new_node_notification(name, hops)
