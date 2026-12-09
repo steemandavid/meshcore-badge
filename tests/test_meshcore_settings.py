@@ -22,7 +22,10 @@ class FakePrefs:
         self.data = {}
 
     def _get(self, key, default):
-        return self.data.get(key, default)
+        # like MicroPythonOS's SharedPreferences: a stored None reads back as the default
+        # (that hid "My own values" for the radio behind the preset until 0.9.8)
+        v = self.data.get(key)
+        return default if v is None else v
 
     def get_int(self, key, default):
         return self._get(key, default)

@@ -21,6 +21,7 @@ to tell answers apart), the server's time for a login.
 import struct
 
 from mcbadge_dm import encrypt_then_mac, mac_then_decrypt, CIPHER_MAC_SIZE
+import mcbadge_rptcfg
 
 PAYLOAD_TYPE_RESPONSE = 0x01
 PATH_EXTRA_RESPONSE = 0x01        # the "extra" tag inside a PATH return
@@ -48,10 +49,12 @@ def encode_login(secret, sender_pubkey, dst_hash, timestamp, password, sync_sinc
     """The payload of an ANON_REQ that logs in with a password.
 
     A room server's login carries a second 4-byte field after the timestamp: fetch the
-    messages since then (sync_since; None or 0 for everything)."""
-    pw = password.encode("utf-8") if isinstance(password, str) else bytes(password)
-    if len(pw) > MAX_PASSWORD_LEN or not pw:
-        raise ValueError("a password of 1 to %d bytes" % MAX_PASSWORD_LEN)
+    messages since then (sync_since; None or 0 for everything).
+    An empty password asks the server to look us up in its access list (setperm): the
+    zero padding after the timestamp is what the firmware reads as "blank password"."""
+    pw = password.encode("utf-8") if isinstance(password, str) else bytes(password or b"")
+    if len(pw) > MAX_PASSWORD_LEN or b"\x00" in pw:
+        raise ValueError("a password of at most %d bytes" % MAX_PASSWORD_LEN)
     core = struct.pack("<I", timestamp & 0xFFFFFFFF)
     if sync_since is not None:
         core += struct.pack("<I", sync_since & 0xFFFFFFFF)
@@ -64,7 +67,9 @@ def encode_req(secret, sender_pubkey, dst_hash, timestamp, req_type, data=b""):
     return bytes([dst_hash & 0xFF, sender_pubkey[0]]) + encrypt_then_mac(secret, core)
 
 
-# --- CLI commands, read-only (F-RP-5) ----------------------------------------- #
+# --- CLI commands (F-RP-5) ----------------------------------------------------- #
+# The read menu below; settings and actions are built by mcbadge_rptcfg, which also holds
+# the gate every command passes (encode_cli).
 # A CLI command is a TXT_MSG to a server that knows us as admin: [ts 4][txt type << 2][text].
 # The firmware (CommonCLI::handleCommand) matches commands by their FIRST letters, so
 # "rebootx" reboots. This app therefore never sends typed text: only these exact strings,
@@ -91,11 +96,15 @@ CLI_READ_COMMANDS = (
 _CLI_ALLOWED = tuple(c for _, c in CLI_READ_COMMANDS)
 
 
-def encode_cli(secret, sender_pubkey, dst_hash, timestamp, command):
-    """The payload of a read-only CLI command. Raises ValueError for any other text."""
-    if command not in _CLI_ALLOWED:
-        raise ValueError("not a read-only command: %r" % (command,))
-    core = struct.pack("<IB", timestamp & 0xFFFFFFFF, TXT_TYPE_CLI_DATA << 2) + command.encode()
+def encode_cli(secret, sender_pubkey, dst_hash, timestamp, command, tag=None, own_pubkey_hex=None):
+    """The payload of a CLI command. Only commands mcbadge_rptcfg builds pass (its
+    check_command is the gate); anything else raises ValueError. With a tag the command goes
+    out as "NN|command", and the firmware puts the same NN| in front of its reply."""
+    why = mcbadge_rptcfg.check_command(command, own_pubkey_hex)
+    if why:
+        raise ValueError("refused %r: %s" % (command, why))
+    text = command if tag is None else mcbadge_rptcfg.tag_command(tag, command)
+    core = struct.pack("<IB", timestamp & 0xFFFFFFFF, TXT_TYPE_CLI_DATA << 2) + text.encode()
     return bytes([dst_hash & 0xFF, sender_pubkey[0]]) + encrypt_then_mac(secret, core)
 
 
@@ -322,8 +331,10 @@ def permissions_text(perms, is_admin=False):
     """The role a server gave us."""
     if is_admin:
         return "admin"
-    role = perms & 0x03          # PERM_ACL_ROLE_MASK: 1 guest, 2 read only, 3 admin
-    return {0: "none", 1: "guest", 2: "read only", 3: "admin"}.get(role, "guest")
+    # PERM_ACL_ROLE_MASK, firmware ClientACL.h: 0 guest, 1 read only, 2 read/write, 3 admin
+    # (until 0.9.8 the app read these one off: a guest showed as "none")
+    role = perms & 0x03
+    return {0: "guest", 1: "read only", 2: "read/write", 3: "admin"}[role]
 
 
 # --- active discovery of repeaters in direct range (F-CT-7) ------------------- #

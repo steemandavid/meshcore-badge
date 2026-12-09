@@ -24,6 +24,8 @@
 # Adverts are learned UNVERIFIED (their signatures are not checked); only a chat node that you
 # ADD as a contact can exchange DMs with you, and the contact + history are persisted.
 
+import time
+
 import lvgl as lv
 
 from mpos import (Activity, Intent, MposKeyboard, InputActivity, DisplayMetrics,
@@ -38,6 +40,7 @@ import mcbadge_geo
 from mcbadge_manager import MeshCoreManager, check_text, MAX_TEXT_LEN
 from mcbadge_advert import ADV_TYPE_CHAT, ADV_TYPE_NAMES, ADV_TYPE_REPEATER, ADV_TYPE_ROOM
 import mcbadge_req
+import mcbadge_rptcfg
 import mcbadge_version
 import mcbadge_presets
 import mcbadge_settings
@@ -1611,6 +1614,350 @@ def list_items():
 
 
 # --------------------------------------------------------------------------- #
+# Repeater settings (F-RP-5, write)
+# --------------------------------------------------------------------------- #
+_RISK_TEXT = {
+    mcbadge_rptcfg.RISK_SERVICE: "This changes how the repeater serves everyone around it.",
+    mcbadge_rptcfg.RISK_REBOOT: "The repeater is off the air for a moment, and changes that wait "
+                                "for a reboot take effect.",
+    mcbadge_rptcfg.RISK_ACCESS: "This changes who can log in to the repeater.",
+}
+_CLI_TIMEOUT_S = 15
+
+
+class RepeaterSettingsActivity(Activity):
+    """The settings of a repeater we are admin of, read and changed over the air.
+
+    Intent extras: pubkey, section (None for the overview). Every command is built by
+    mcbadge_rptcfg from a known setting and a checked value; nothing typed goes out as a
+    command. Commands go one at a time: the next leaves when the answer to the previous one
+    is in, or after _CLI_TIMEOUT_S seconds."""
+
+    def __init__(self):
+        super().__init__()
+        self.pubkey = None
+        self.section = None
+        self.list = None
+        self.status = None
+        self._queue = []
+        self._waiting = None          # (command, deadline)
+        self._failed = set()
+        self._sub = None
+        self._timer = None
+        self._dirty = True
+        self._pending_edit = None
+        self._note = ""
+
+    # --- screen -------------------------------------------------------------
+    def onCreate(self):
+        extras = (self.getIntent().extras if self.getIntent() is not None else {}) or {}
+        self.pubkey = extras.get("pubkey")
+        self.section = extras.get("section")
+        m = MeshCoreManager.get_instance()
+        e = m.server(self.pubkey) or {}
+        col = lv.obj()
+        col.set_flex_flow(lv.FLEX_FLOW.COLUMN)
+        col.set_style_pad_all(6, 0)
+        col.set_style_pad_gap(6, 0)
+        name = e.get("name") or (m.get_node(self.pubkey) or {}).get("name") or "Repeater"
+        label(col, "%s: %s" % (name, self.section or "settings"), lv.font_montserrat_16)
+        self.status = label(col, "", lv.font_montserrat_14)
+        if self.section:
+            bar = hrow(col)
+            button(bar, "Read again", self._read_all, grow=1)
+        self.list = rows_container(col)
+        self.setContentView(col)
+
+    def onResume(self, screen):
+        super().onResume(screen)
+        m = MeshCoreManager.get_instance()
+        self._sub = lambda ev, data: self._on_event(ev, data)
+        m.add_subscriber(self._sub)
+        self._timer = lv.timer_create(lambda t: self._tick(), 1000, None)
+        if self.section and not self._queue and self._waiting is None:
+            self._queue = [c for c in self._reads() if m.cli_value(self.pubkey, c) is None]
+            self._next()
+        self._dirty = True
+
+    def onPause(self, screen):
+        super().onPause(screen)
+        if self._sub is not None:
+            MeshCoreManager.get_instance().remove_subscriber(self._sub)
+            self._sub = None
+        if self._timer is not None:
+            self._timer.delete()
+            self._timer = None
+
+    def _reads(self):
+        return [mcbadge_rptcfg.get_command(s[1]) for s in mcbadge_rptcfg.settings_in(self.section)]
+
+    def _read_all(self):
+        self._failed = set()
+        self._queue = [c for c in self._reads() if c not in self._queue]
+        if self._waiting is None:
+            self._next()
+        self._dirty = True
+
+    def _fill(self):
+        m = MeshCoreManager.get_instance()
+        self.list.clean()
+        if not self.section:
+            for sec in mcbadge_rptcfg.SECTIONS:
+                list_row(self.list, sec, lambda s=sec: self.startActivity(Intent(
+                    activity_class=RepeaterSettingsActivity,
+                    extras={"pubkey": self.pubkey, "section": s})))
+            got = m.cli_value(self.pubkey, "get radio")
+            list_row(self.list, "Radio: frequency, bandwidth, SF, CR", self._edit_radio,
+                     sub=got[0] if got else "tap to read and change")
+            list_row(self.list, "Admin password", self._edit_password, sub="change, entered twice")
+            list_row(self.list, "Regions", self._regions)
+            list_row(self.list, "Permissions of a contact", self._permissions)
+            list_row(self.list, "Actions", self._actions, sub="advert, clock sync, reboot, ...")
+            hint(self.list, "Changes go over the air to the repeater and take some seconds each. "
+                            "The app offers only settings it can check: no free commands, and "
+                            "never power off, firmware update or a new identity.")
+            return
+        for s in mcbadge_rptcfg.settings_in(self.section):
+            cmd = mcbadge_rptcfg.get_command(s[1])
+            got = m.cli_value(self.pubkey, cmd)
+            if got is not None:
+                sub = got[0] if got[0] != "" else "(empty)"
+                for lbl, val in s[3].get("choices", ()):
+                    if val == got[0]:
+                        sub = lbl
+            elif self._waiting and self._waiting[0] == cmd:
+                sub = "reading..."
+            elif cmd in self._failed:
+                sub = "no answer"
+            else:
+                sub = "not read yet"
+            list_row(self.list, s[2], lambda st=s: self._edit(st), sub=sub)
+
+    # --- the command queue ----------------------------------------------------
+    def _next(self):
+        if self._waiting is not None or not self._queue:
+            return
+        cmd = self._queue.pop(0)
+        ok, err = MeshCoreManager.get_instance().server_cli(self.pubkey, cmd)
+        if not ok:
+            self._queue = []
+            self._set_status(err or "Could not send")
+            return
+        if cmd in mcbadge_rptcfg.NO_REPLY:
+            self._set_status("Sent: %s. The repeater is back in about ten seconds." % cmd)
+            self._next()
+            return
+        self._waiting = (cmd, time.time() + _CLI_TIMEOUT_S)
+        self._dirty = True
+
+    def _tick(self):
+        if self._waiting is not None and time.time() > self._waiting[1]:
+            self._failed.add(self._waiting[0])
+            self._set_status("No answer to: %s" % self._shown_cmd(self._waiting[0]))
+            self._waiting = None
+            self._next()
+        if self._dirty:
+            self._dirty = False
+            self._fill()
+            if self._waiting is not None:
+                left = len(self._queue)
+                self.status.set_text("Waiting for the repeater%s..." % (
+                    " (%d more)" % left if left else ""))
+            else:
+                self.status.set_text(self._note)
+
+    def _on_event(self, event, data):
+        if event != "server" or not data or data[0] != self.pubkey or data[1] != "cli":
+            return
+        e = MeshCoreManager.get_instance().server(self.pubkey) or {}
+        cli = e.get("cli") or {}
+        if self._waiting is not None and cli.get("command") in (
+                self._waiting[0], "password ***"):
+            self._waiting = None
+        if not self._is_read(cli.get("command") or ""):
+            self._set_status("%s: %s" % (cli.get("command"), cli.get("reply")))
+        self._dirty = True
+        self._next()           # runs on the worker: server_cli only queues a packet
+
+    @staticmethod
+    def _is_read(cmd):
+        return cmd.startswith("get ")
+
+    @staticmethod
+    def _shown_cmd(cmd):
+        return "password ***" if cmd.startswith("password ") else cmd
+
+    def _set_status(self, text):
+        """The outcome of the last change; the timer puts it on screen (on the UI thread)."""
+        self._note = text
+        self._dirty = True
+
+    def _send(self, cmd, after=None):
+        """Queue one change, followed by the reads that show its effect."""
+        self._queue = [cmd] + list(after or ()) + [c for c in self._queue if c not in (after or ())]
+        self._set_status("Sending: %s" % self._shown_cmd(cmd))
+        self._next()
+        self._dirty = True
+
+    def _confirm_send(self, cmd, after=None, extra=""):
+        risk = mcbadge_rptcfg.risk_of(cmd)
+        text = "Send to the repeater:\n%s" % self._shown_cmd(cmd)
+        if extra:
+            text += "\n\n" + extra
+        elif risk in _RISK_TEXT:
+            text += "\n\n" + _RISK_TEXT[risk]
+        confirm(text, lambda: self._send(cmd, after), yes="Send")
+
+    # --- editing one setting ------------------------------------------------
+    def _edit(self, s):
+        key, title, t = s[1], s[2], s[3]
+        if t["kind"] == "onoff":
+            menu(title, [("on", lambda: self._change(key, "on")),
+                         ("off", lambda: self._change(key, "off"))])
+            return
+        if t["kind"] == "choice":
+            menu(title, [(lbl, lambda v=val: self._change(key, v)) for lbl, val in t["choices"]])
+            return
+        got = MeshCoreManager.get_instance().cli_value(self.pubkey, mcbadge_rptcfg.get_command(key))
+        self._input(title, got[0] if got else "", s[5], lambda v: self._change(key, v))
+
+    def _input(self, title, value, note, then):
+        self._pending_edit = then
+        setting = {"key": "rpt", "title": title, "ui": "textarea", "note": note or "",
+                   "placeholder": ""}
+        self.startActivityForResult(
+            Intent(activity_class=InputActivity, extras={"setting": setting, "value": value or ""}),
+            self._on_input)
+
+    def _on_input(self, result):
+        then, self._pending_edit = self._pending_edit, None
+        if then is None or not result or not result.get("result_code"):
+            return
+        value = result.get("data", {}).get("value")
+        lv.async_call(lambda _: then("" if value is None else str(value)), None)
+
+    def _change(self, key, text):
+        cmd, err = mcbadge_rptcfg.set_command(key, text)
+        if err:
+            notice(err)
+            return
+        after = [mcbadge_rptcfg.get_command(key)]
+        if mcbadge_rptcfg.risk_of(cmd) == mcbadge_rptcfg.RISK_NONE:
+            self._send(cmd, after)
+        else:
+            self._confirm_send(cmd, after)
+
+    # --- radio ------------------------------------------------------------------
+    def _edit_radio(self):
+        m = MeshCoreManager.get_instance()
+        got = m.cli_value(self.pubkey, "get radio")
+        if got is None:
+            self._send("get radio")
+            notice("Reading the repeater's radio settings. Tap the row again once they show.")
+            return
+        cur = mcbadge_rptcfg.parse_radio(got[0])
+        self._input("Radio: MHz, kHz, SF, CR", ",".join(cur) if cur else got[0],
+                    "frequency, bandwidth, spreading factor, coding rate, e.g. 869.618,62.5,8,8",
+                    self._radio_values)
+
+    def _radio_values(self, text):
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) != 4:
+            notice("Four values, separated by commas: frequency, bandwidth, SF, CR")
+            return
+        temp, err = mcbadge_rptcfg.tempradio_command(*(parts + ["10"]))
+        save, _ = mcbadge_rptcfg.radio_command(*parts)
+        if err:
+            notice(err)
+            return
+        mine = MeshCoreManager.get_instance().radio_info().get("description") or "its own settings"
+        warn = ("This badge stays on %s. To reach the repeater on the new settings, put the "
+                "badge on them too." % mine)
+        menu("Radio %s" % ",".join(parts), [
+            ("Try 10 min", lambda: self._confirm_send(
+                temp, ["get radio"], "The repeater switches at once and goes back to its saved "
+                "settings after 10 minutes or a reboot. " + warn)),
+            ("Save", lambda: self._confirm_send(
+                save, ["get radio"], "Saved now, used after the next reboot. Until you reboot "
+                "it nothing changes. " + warn)),
+        ])
+
+    # --- admin password -------------------------------------------------------
+    def _edit_password(self):
+        self._input("New admin password", "", "1 to 15 characters, no spaces",
+                    lambda first: self._input("The same password again", "", "",
+                                              lambda again: self._password(first, again)))
+
+    def _password(self, first, again):
+        cmd, err = mcbadge_rptcfg.check_password(first, again)
+        if err:
+            notice(err)
+            return
+        self._confirm_send(cmd, None, "From now on the repeater wants this password for "
+                           "admin logins. This badge stays logged in and remembers it.")
+
+    # --- regions, permissions, actions --------------------------------------
+    def _regions(self):
+        ask = lambda op, title, note="": (lambda: self._input(title, "", note, lambda v: self._region(op, v)))
+        menu("Regions", [
+            ("Show", lambda: self._send("region")),
+            ("Home", lambda: self._send("region home")),
+            ("Default", lambda: self._send("region default")),
+            ("Add", ask("put", "Add region", "name, or name and parent region")),
+            ("Remove", ask("remove", "Remove region")),
+            ("Allow flood", ask("allowf", "Allow flood in region")),
+            ("Deny flood", ask("denyf", "Deny flood in region")),
+            ("Set home", ask("home", "Home region")),
+            ("Set default", ask("default", "Default scope region")),
+            ("Save", lambda: self._send("region save")),
+        ])
+
+    def _region(self, op, text):
+        parts = text.split()
+        if not parts or len(parts) > (2 if op == "put" else 1):
+            notice("A region name%s" % (" and optionally its parent" if op == "put" else ""))
+            return
+        cmd, err = mcbadge_rptcfg.region_command(op, parts[0], parts[1] if len(parts) > 1 else None)
+        if err:
+            notice(err)
+            return
+        self._confirm_send(cmd, None, "Region changes are kept until a reboot; Save makes them "
+                           "permanent.")
+
+    def _permissions(self):
+        m = MeshCoreManager.get_instance()
+        contacts = [c for c in m.get_contacts() if len(c.get("pubkey") or "") == 64][:9]
+        if not contacts:
+            notice("Permissions are given per contact: add the node as a contact first.")
+            return
+        menu("Whose permissions?", [((c.get("name") or c["pubkey"][:8])[:14],
+                                     lambda c=c: self._role(c)) for c in contacts])
+
+    def _role(self, contact):
+        own, _ = MeshCoreManager.get_instance().get_identity()
+        own_hex = bytes(own).hex() if own else None
+
+        def pick(perms):
+            cmd, err = mcbadge_rptcfg.setperm_command(contact["pubkey"], perms, own_hex)
+            if err:
+                notice(err)
+                return
+            self._confirm_send(cmd, None, "%s gets: %s." % (
+                contact.get("name") or contact["pubkey"][:8],
+                dict((v, k) for k, v in mcbadge_rptcfg.ROLES)[perms]))
+        menu("Role", [(lbl, lambda p=p: pick(p)) for lbl, p in mcbadge_rptcfg.ROLES])
+
+    def _actions(self):
+        items = []
+        for _key, title, cmd, _risk, ask in mcbadge_rptcfg.ACTIONS:
+            if ask:
+                items.append((title, lambda c=cmd, a=ask: confirm(a, lambda: self._send(c), yes="Send")))
+            else:
+                items.append((title, lambda c=cmd: self._send(c)))
+        menu("Actions", items)
+
+
+# --------------------------------------------------------------------------- #
 # Quick messages
 # --------------------------------------------------------------------------- #
 class QuickPickActivity(Activity):
@@ -1911,9 +2258,9 @@ class ServerActivity(Activity):
     """A repeater or a room server we are not chatting with but asking things of (F-RP-1..3).
 
     Intent extras: pubkey. Log in with the server's password; then ask its status and its
-    owner information. This app only reads: it changes nothing on a server, also when the
-    password makes us its administrator. The password is kept sealed on the badge, and used
-    to log in again next time."""
+    owner information. As administrator, Read sends read-only commands and Settings opens
+    RepeaterSettingsActivity, which changes the server's settings through mcbadge_rptcfg.
+    The password is kept sealed on the badge, and used to log in again next time."""
 
     def __init__(self):
         super().__init__()
@@ -1926,6 +2273,8 @@ class ServerActivity(Activity):
         self.owner_btn = None
         self.telem_btn = None
         self.nbr_btn = None
+        self.cli_btn = None
+        self.cfg_btn = None
         self.login_btn = None
         self._busy = False
         self._sub = None
@@ -1955,11 +2304,12 @@ class ServerActivity(Activity):
         self.nbr_btn = button(bar, "Neighbours", self._ask_neighbours, grow=1)
         button(bar, "Trace", self._trace, grow=1)
         bar = hrow(col)
-        self.cli_btn = button(bar, "Commands (read-only)", self._ask_cli, grow=1)
+        self.cli_btn = button(bar, "Read", self._ask_cli, grow=1)
+        self.cfg_btn = button(bar, "Settings", self._settings, grow=1)
         self.result = label(col, "")
-        hint(col, "This app only reads from a server, also when the password makes it "
-                  "administrator: Commands offers only commands that read. Requests go over "
-                  "the air: an answer takes some seconds.")
+        hint(col, "Read and Settings need the admin password. Settings changes the repeater "
+                  "over the air, one checked setting at a time; there are no free commands. "
+                  "An answer takes some seconds.")
         self.setContentView(col)
 
     def onResume(self, screen):
@@ -1994,8 +2344,6 @@ class ServerActivity(Activity):
             state = "Not logged in."
         else:
             state = "Logged in as %s." % (e.get("role") or "guest")
-            if e.get("role") == "admin":
-                state += " (this app only reads)"
         lines = []
         if e.get("last") == "stats" and e.get("stats"):
             lines = mcbadge_req.format_stats(e["stats"])
@@ -2023,10 +2371,11 @@ class ServerActivity(Activity):
                     b.remove_state(lv.STATE.DISABLED)
                 else:
                     b.add_state(lv.STATE.DISABLED)
-            if cli_ok:
-                self.cli_btn.remove_state(lv.STATE.DISABLED)
-            else:
-                self.cli_btn.add_state(lv.STATE.DISABLED)
+            for b in (self.cli_btn, self.cfg_btn):
+                if cli_ok:
+                    b.remove_state(lv.STATE.DISABLED)
+                else:
+                    b.add_state(lv.STATE.DISABLED)
             self.title.set_text(title)
             self.state.set_text(state)
             self.result.set_text(text)
@@ -2044,7 +2393,7 @@ class ServerActivity(Activity):
     def _ask_password(self):
         pw = MeshCoreManager.get_instance().server_password(self.pubkey) or ""
         setting = {"key": "password", "title": "Password of this server", "ui": "textarea",
-                   "placeholder": "guest, read only or admin password"}
+                   "placeholder": "empty: only if the server lists this badge"}
         self.startActivityForResult(
             Intent(activity_class=InputActivity, extras={"setting": setting, "value": pw}),
             self._on_password)
@@ -2053,8 +2402,8 @@ class ServerActivity(Activity):
         if not result or not result.get("result_code"):
             return
         pw = (result.get("data", {}).get("value") or "").strip()
-        if pw:
-            lv.async_call(lambda _: self._login(pw), None)
+        # empty is a login too: a server that has us on its access list lets us in
+        lv.async_call(lambda _: self._login(pw, keep=bool(pw)), None)
 
     def _login(self, pw, keep=True):
         """Off the UI thread: deriving the shared key takes about 0.6 s."""
@@ -2078,8 +2427,12 @@ class ServerActivity(Activity):
         finally:
             self._busy = False
 
+    def _settings(self):
+        self.startActivity(Intent(activity_class=RepeaterSettingsActivity,
+                                  extras={"pubkey": self.pubkey}))
+
     def _ask_cli(self):
-        menu("Read-only commands", [(lbl, lambda c=cmd: self._cli(c))
+        menu("Read", [(lbl, lambda c=cmd: self._cli(c))
                                      for lbl, cmd in mcbadge_req.CLI_READ_COMMANDS])
 
     def _cli(self, command):

@@ -228,16 +228,32 @@ def test_route_names():
     print("route names: ok")
 
 
-def test_cli_read_only():
+def _cli_reply(text, ts):
+    reply = struct.pack("<IB", ts, rq.TXT_TYPE_CLI_DATA << 2) + text
+    return MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
+                          bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
+
+
+def _sent_text(m):
+    payload = _queued(m, PAYLOAD_TYPE_TXT_MSG)
+    _assert(payload[0] == SRV_PUB[0] and payload[1] == ME_PUB[0])
+    pt = dm.mac_then_decrypt(SECRET, payload[2:4], payload[4:])
+    _assert(pt is not None and pt[4] == rq.TXT_TYPE_CLI_DATA << 2, pt)
+    return pt[5:].rstrip(b"\x00").decode()
+
+
+def test_cli():
     m = _fresh()
     _assert(m.server_cli(SRV, "ver") == (False, "log in first"))
     e = m._server_entry(SRV)
     e["secret"] = SECRET
     _assert(m.server_cli(SRV, "ver") == (False, "commands need the admin password"))
     e["admin"] = True
-    # never anything outside the list: not even a command that starts like one
-    for bad in ("reboot", "set name x", "verx", "ver ", "get radio x", "clock sync", "region", "", "get advert.interval"):
-        _assert(m.server_cli(SRV, bad) == (False, "not a read-only command"), bad)
+    # only what mcbadge_rptcfg builds: not even a command that starts like a real one
+    for bad in ("verx", "ver ", "get radio x", "", "rebootx", "poweroff", "start ota",
+                "set prv.key " + "00" * 64, "set name a,b", "set tx 99", "07|ver", "erase"):
+        ok, err = m.server_cli(SRV, bad)
+        _assert(not ok and err.startswith("refused"), (bad, err))
         try:
             rq.encode_cli(SECRET, ME_PUB, SRV_PUB[0], 1, bad)
             raise AssertionError("encoder accepted %r" % bad)
@@ -245,36 +261,43 @@ def test_cli_read_only():
             pass
     m._tx_queue = []
     _assert(m.server_cli(SRV, "get radio") == (True, None))
-    payload = _queued(m, PAYLOAD_TYPE_TXT_MSG)
-    _assert(payload[0] == SRV_PUB[0] and payload[1] == ME_PUB[0])
-    pt = dm.mac_then_decrypt(SECRET, payload[2:4], payload[4:])
-    _assert(pt is not None and pt[4] == rq.TXT_TYPE_CLI_DATA << 2, pt)
-    _assert(pt[5:].rstrip(b"\x00") == b"get radio", pt)
-    # the repeater's reply: a TXT_MSG with its own timestamp, type CLI_DATA
-    reply = struct.pack("<IB", 1796700000, rq.TXT_TYPE_CLI_DATA << 2) + b"> 869.618,62.5,8,8"
-    raw = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
-                         bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
-    m._ingest(raw, rssi=-60, snr=10.0)
+    tag = e["cli_tag"]
+    _assert(_sent_text(m) == "%02d|get radio" % tag)
+    m._ingest(_cli_reply(b"%02d|> 869.618,62.5,8,8" % tag, 1796700000), rssi=-60, snr=10.0)
     _assert(e.get("cli") == {"command": "get radio", "reply": "> 869.618,62.5,8,8"}, e.get("cli"))
     _assert(e["last"] == "cli")
-    # an answer that never comes must not shift the label of the next one
+    _assert(m.cli_value(SRV, "get radio")[0] == "869.618,62.5,8,8")
+    # replies are matched by their tag: a lost answer shifts nothing, a late one lands right
     m._tx_queue = []
-    _assert(m.server_cli(SRV, "board")[0] and m.server_cli(SRV, "clock")[0])
-    reply = struct.pack("<IB", 1796700009, rq.TXT_TYPE_CLI_DATA << 2) + b"11:10 - 7/12/2026 UTC"
-    raw = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
-                         bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
-    m._ingest(raw, rssi=-60, snr=10.0)
+    _assert(m.server_cli(SRV, "board")[0])
+    t_board = e["cli_tag"]
+    _assert(m.server_cli(SRV, "clock")[0])
+    t_clock = e["cli_tag"]
+    m._ingest(_cli_reply(b"%02d|11:10 - 7/12/2026 UTC" % t_clock, 1796700009), rssi=-60, snr=10.0)
     _assert(e["cli"]["command"] == "clock", e["cli"])
+    m._ingest(_cli_reply(b"%02d|Heltec V4 OLED" % t_board, 1796700010), rssi=-60, snr=10.0)
+    _assert(e["cli"] == {"command": "board", "reply": "Heltec V4 OLED"}, e["cli"])
+    # an untagged reply (older firmware) belongs to the latest command
+    _assert(m.server_cli(SRV, "ver")[0])
+    m._ingest(_cli_reply(b"v1.18.0 (Build: 15 Oct 2026)", 1796700011), rssi=-60, snr=10.0)
+    _assert(e["cli"]["command"] == "ver", e["cli"])
+    # a successful set updates the cached value of its get
+    _assert(m.server_cli(SRV, "set name bench two")[0])
+    m._ingest(_cli_reply(b"%02d|OK" % e["cli_tag"], 1796700012), rssi=-60, snr=10.0)
+    _assert(m.cli_value(SRV, "get name")[0] == "bench two", m.cli_value(SRV, "get name"))
+    # a changed admin password is remembered for the next login, and never shown or cached
+    _assert(m.server_cli(SRV, "password n3wpass")[0])
+    m._ingest(_cli_reply(b"%02d|password now: n3wpass" % e["cli_tag"], 1796700013), rssi=-60, snr=10.0)
+    _assert(e["cli"] == {"command": "password ***", "reply": "password changed"}, e["cli"])
+    _assert(m.server_password(SRV) == "n3wpass", m.server_password(SRV))
+    _assert(not any("n3wpass" in k for k in e["cli_values"]), e["cli_values"])
     # the repeater is a contact as well: its answer is still an answer, not a chat message
     _assert(m.add_contact(SRV, "REP", 2)[0])
     _assert(m.server_cli(SRV, "board")[0])
-    reply = struct.pack("<IB", 1796700019, rq.TXT_TYPE_CLI_DATA << 2) + b"Seeed SenseCap Solar"
-    raw = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",
-                         bytes([ME_PUB[0], SRV_PUB[0]]) + dm.encrypt_then_mac(SECRET, reply)).to_bytes()
-    m._ingest(raw, rssi=-60, snr=10.0)
+    m._ingest(_cli_reply(b"%02d|Seeed SenseCap Solar" % e["cli_tag"], 1796700019), rssi=-60, snr=10.0)
     _assert(e["cli"] == {"command": "board", "reply": "Seeed SenseCap Solar"}, e["cli"])
     _assert(not m._dm_messages.get(SRV), "the answer must not become a chat message")
-    print("read-only CLI: ok")
+    print("CLI: ok")
 
 
 if __name__ == "__main__":

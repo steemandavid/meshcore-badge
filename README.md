@@ -57,10 +57,15 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   SD card (FAT32; the card must not be exFAT).
 - **Repeaters and room servers** — log in with a password (kept sealed on the badge), read a
   repeater's status, telemetry (battery, temperature, GPS, other sensors), its neighbours and its
-  owner information, and trace it (the SNR both ways). As admin, a menu of read-only commands
-  (version, board, clock, power, radio, name, repeat, owner, flood max, neighbours): never typed
-  text, because the firmware matches commands by their first letters. This app only reads from a server, also when the
-  password makes it administrator.
+  owner information, and trace it (the SNR both ways). A blank password logs in a badge that is on
+  the server's access list. As admin, **Settings** changes a repeater over the air: name,
+  position, owner, guest and admin password, transmit power and the other radio timings, routing
+  (repeat, flood limits, loop detection), advert intervals, the radio itself (try it for 10
+  minutes, or save it for after a reboot), regions, permissions of a contact, and actions
+  (advert, clock sync, discover neighbours, clear stats, power saving, reboot). Every command is
+  built from a known setting and a checked value, never typed text, because the firmware matches
+  commands by their first letters; power off, firmware update, a new private key and erase are
+  never sent.
 - **Radio presets** — the presets published by the MeshCore project (EU/UK (Narrow) by default),
   or your own frequency, bandwidth, spreading factor, coding rate and power. Changed live.
 - **Identity** — Ed25519 keypair (pure-Python, on-device), signed adverts (manual, or automatic

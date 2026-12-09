@@ -14,6 +14,10 @@ import mcbadge_scope
 DEFAULT_QUICK_MESSAGES = ["OK", "Yes", "No", "On my way", "Where are you?", "Come to the bar"]
 MIN_AUTO_ADVERT_H = 3          # NF-6: never flood an advert more often than this
 
+# "preset" holds this marker for "my own values": MicroPythonOS's SharedPreferences gives
+# the default back for a stored None, which kept the badge on the preset (fixed in 0.9.8).
+CUSTOM_PRESET = "custom"
+
 # name -> (type, default)
 DEFAULTS = {
     # DMs: sends per round (1..4: the attempt counter on the air has 2 bits), see plan_retry()
@@ -140,6 +144,8 @@ class Settings:
             elif typ is bool:
                 ed.put_bool(name, cleaned)
             elif typ is str:
+                if name == "preset" and cleaned is None:
+                    cleaned = CUSTOM_PRESET      # a stored None reads back as the default
                 ed.put_string(name, cleaned)
             else:
                 if typ is list:
@@ -226,7 +232,7 @@ class Settings:
         if name == "quick_messages":
             return clean_quick_messages(value, default)
         if name == "preset":
-            if value is None or value == "":
+            if value is None or value == "" or value == CUSTOM_PRESET:
                 return None
             if value not in mcbadge_presets.preset_titles():
                 raise ValueError("unknown preset")

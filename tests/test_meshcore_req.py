@@ -48,6 +48,11 @@ def test_login_and_request_roundtrip():
         _assert(False, "a 16-byte password accepted")
     except ValueError:
         pass
+    # a blank password (log in from the access list): the byte after the timestamp is 0
+    blank = rq.encode_login(secret, me_pub, srv_pub[0], ts, "")
+    got = rq.decode_envelope(blank[0:1] + bytes([me_pub[0]]) + blank[33:], srv_pub[0],
+                             [(me_pub, mc.shared_secret(srv_prv, me_pub))])
+    _assert(got and got[1][:4] == struct.pack("<I", ts) and got[1][4] == 0, got)
     print("login and request: ok")
 
 
@@ -58,8 +63,9 @@ def test_login_reply_and_stats():
     d = rq.parse_login_reply(reply[:4] + bytes([0x81]) + reply[5:])
     _assert(d["ok"] is False)
     _assert(rq.parse_login_reply(reply[:8]) is None)
-    _assert(rq.permissions_text(3, True) == "admin" and rq.permissions_text(0) == "none"
-            and rq.permissions_text(1) == "guest" and rq.permissions_text(2) == "read only")
+    _assert(rq.permissions_text(3, True) == "admin" and rq.permissions_text(0) == "guest"
+            and rq.permissions_text(1) == "read only" and rq.permissions_text(2) == "read/write"
+            and rq.permissions_text(3) == "admin")
     stats = dict(batt_mv=4123, tx_queue_len=2, noise_floor=-108, last_rssi=-71, n_recv=1500,
                  n_sent=900, air_time_s=7200, up_time_s=93784, n_sent_flood=800, n_sent_direct=100,
                  n_recv_flood=1400, n_recv_direct=100, err_events=0, last_snr_x4=42,

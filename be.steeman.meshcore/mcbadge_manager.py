@@ -51,6 +51,7 @@ import mcbadge_scope
 import mcbadge_trace
 import mcbadge_geo
 import mcbadge_req      # noqa: F401
+import mcbadge_rptcfg
 import mcbadge_companion
 import mcbadge_ble
 
@@ -3880,7 +3881,11 @@ class MeshCoreManager:
         e["await"] = ("login", ts)
         # a room server is told to send the messages since our last visit
         sync = e.get("sync_ts") if e.get("type") == ADV_TYPE_ROOM else None
-        payload = mcbadge_req.encode_login(secret, pub, other[0], ts, password, sync)
+        try:
+            payload = mcbadge_req.encode_login(secret, pub, other[0], ts, password, sync)
+        except ValueError as err:
+            e.pop("await", None)
+            return (False, str(err))
         self._send_server_packet(e, PAYLOAD_TYPE_ANON_REQ, payload)
         print("MeshCore: login sent to %s" % (e.get("name") or pubkey_hex[:2]))
         self._notify("server", (pubkey_hex, "login-sent"))
@@ -3903,28 +3908,63 @@ class MeshCoreManager:
         return (True, None)
 
     def server_cli(self, pubkey_hex, command):
-        """Send one read-only CLI command (mcbadge_req.CLI_READ_COMMANDS) to a server we are
-        admin of. Anything else is refused here and again in the encoder. Returns (ok, err)."""
-        if command not in [c for _, c in mcbadge_req.CLI_READ_COMMANDS]:
-            return (False, "not a read-only command")
+        """Send one CLI command to a server we are admin of. Only commands mcbadge_rptcfg
+        builds go out (its check_command is the gate, here and again in the encoder).
+        Each goes out with an "NN|" tag that the firmware echoes, so its reply is matched
+        to it even when an earlier answer got lost. Returns (ok, err)."""
         e = self._managed.get(pubkey_hex)
         pub, _ = self.get_identity()
         if e is None or e.get("secret") is None or pub is None:
             return (False, "log in first")
         if not e.get("admin"):
             return (False, "commands need the admin password")
+        why = mcbadge_rptcfg.check_command(command, bytes(pub).hex())
+        if why:
+            return (False, "refused: %s" % why)
         problem = self._tx_ready()
         if problem:
             return (False, problem)
         ts = self._next_ts(e)
-        payload = mcbadge_req.encode_cli(e["secret"], pub, int(pubkey_hex[:2], 16), ts, command)
-        # Only the latest command is waited for: the reply carries the server's own clock and
-        # nothing else ties it to a command, and an answer that got lost must not shift the
-        # labels of the ones after it (it did, when they were queued). One at a time, then.
+        tag = (e.get("cli_tag") or 0) % 99 + 1
+        e["cli_tag"] = tag
+        sent = e.setdefault("cli_sent", {})
+        sent[tag] = command
+        for old in [t for t in sent if t != tag and (tag - t) % 99 > 20]:
+            del sent[old]                # tags are reused after 99 commands
+        payload = mcbadge_req.encode_cli(e["secret"], pub, int(pubkey_hex[:2], 16), ts, command,
+                                         tag=tag, own_pubkey_hex=bytes(pub).hex())
+        # an untagged reply (firmware without the prefix) belongs to the latest command
         e["cli_pending"] = command
         self._send_server_packet(e, PAYLOAD_TYPE_TXT_MSG, payload)
-        print("MeshCore: command '%s' sent to %s" % (command, e.get("name") or pubkey_hex[:2]))
+        print("MeshCore: command %02d '%s' sent to %s" % (
+            tag, command if not command.startswith("password ") else "password ***",
+            e.get("name") or pubkey_hex[:2]))
         return (True, None)
+
+    def cli_value(self, pubkey_hex, command):
+        """The last reply to `command` from that server: (text, unix time) or None."""
+        e = self._managed.get(pubkey_hex) or {}
+        return (e.get("cli_values") or {}).get(command)
+
+    def _note_cli_reply(self, pub_hex, e, cmd, text):
+        """Keep the answer per command, and what a successful change means for the cache."""
+        now = mcbadge_clock.wall_s()
+        values = e.setdefault("cli_values", {})
+        if not cmd.startswith("password "):        # never keep a password as a cache key
+            values[cmd] = (text, now)
+        ok = text.startswith("OK") or text.startswith("(OK") or text.startswith("password now: ")
+        if not ok:
+            return
+        if cmd.startswith("set ") and not cmd.startswith("set radio "):
+            key, _sp, val = cmd[4:].partition(" ")
+            values["get " + key] = (val, now)
+        elif cmd.startswith("password "):
+            new = cmd[9:]
+            if text[len("password now: "):].strip() == new:
+                # the server now wants the new password: keep logging in with it
+                self.remember_server_password(pub_hex, new)
+        elif cmd.startswith("powersaving "):
+            values["powersaving"] = (cmd[12:], now)
 
     def _handle_server_text(self, pkt):
         """A TXT_MSG from a server we logged in to, of the CLI type: the answer to a command.
@@ -3941,11 +3981,26 @@ class MeshCoreManager:
         e = self._managed.get(pub_hex)
         if d is None or e is None or d[1] != mcbadge_req.TXT_TYPE_CLI_DATA:
             return False
-        cmd = e.get("cli_pending") or "?"
-        e["cli_pending"] = None
-        e["cli"] = {"command": cmd, "reply": d[2]}
+        tag, text = mcbadge_rptcfg.split_reply(d[2])
+        sent = e.get("cli_sent") or {}
+        if tag is not None and tag in sent:
+            cmd = sent.pop(tag)
+            if cmd == e.get("cli_pending"):
+                e["cli_pending"] = None
+        elif tag is None:
+            cmd = e.get("cli_pending") or "?"
+            e["cli_pending"] = None
+        else:
+            cmd = "?"
+        raw = d[2][3:] if tag is not None else d[2]
+        secret_cmd = cmd.startswith("password ")
+        e["cli"] = {"command": "password ***" if secret_cmd else cmd,
+                    "reply": "password changed" if secret_cmd and text.startswith("password now: ") else raw}
         e["last"] = "cli"
-        print("MeshCore: %s answered '%s': %s" % (e.get("name") or pub_hex[:2], cmd, d[2]))
+        if cmd != "?":
+            self._note_cli_reply(pub_hex, e, cmd, text)
+        print("MeshCore: %s answered '%s': %s" % (e.get("name") or pub_hex[:2],
+                                                  e["cli"]["command"], e["cli"]["reply"]))
         self._notify("server", (pub_hex, "cli"))
         return True
 
