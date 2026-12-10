@@ -59,9 +59,10 @@ DEFAULTS = {
     # Region floods are scoped to (transport codes), without '#'; "" = unscoped. Repeaters
     # that deny unscoped floods only pass on scoped ones (see mcbadge_scope).
     "flood_scope": (str, ""),
-    # Bytes per hop the repeaters add to the path of our floods, minus one: 0 = 1 byte (as
-    # before), 1 = 2 bytes, 2 = 3 bytes. The phone app sets it (CMD_SET_PATH_HASH_MODE).
-    "path_hash_mode": (int, 0),
+    # Bytes per hop the repeaters add to the path of our floods, minus one: 0 = 1 byte (the
+    # default up to 0.9.8), 1 = 2 bytes, 2 = 3 bytes. Repeaters before firmware 1.14 drop 2 and
+    # 3 bytes. Set under Messaging, or by the phone app (CMD_SET_PATH_HASH_MODE).
+    "path_hash_mode": (int, 1),
     # Our position goes in our adverts (when one is set); the phone app's "advert location
     # policy" switches it (CMD_SET_OTHER_PARAMS)
     "advert_position": (bool, True),

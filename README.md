@@ -47,6 +47,9 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   "Send again" or "Stop waiting". A line per day, and between read and unread messages.
 - **Channels your way** — rename a private channel, mute it, keep its messages for N days, sort
   by name; block a sender.
+- **Path hash size** — Messaging settings: 1, 2 or 3 bytes per repeater in the path of what you send
+  (at most 64, 32 or 21 hops). 2-byte by default since 0.9.9; repeaters with firmware older than
+  1.14 drop 2-byte and 3-byte messages, so choose 1-byte where those are still around.
 - **Flood scope** — send floods inside a region (transport codes), as current MeshCore apps do;
   off by default; a channel can have its own (channel menu, Flood scope). Message details show
   the repeaters a message came through, by name where known.

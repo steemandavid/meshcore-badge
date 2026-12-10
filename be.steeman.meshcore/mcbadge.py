@@ -1542,6 +1542,10 @@ def radio_items():
 def message_items():
     """The rows of "Messaging" (F-DM-2, F-DT-3)."""
     return [
+        {"title": "Path hash size", "name": "path_hash_mode", "ui": "radiobuttons",
+         "options": [("1-byte (max 64 hops)", 0), ("2-byte (max 32 hops)", 1),
+                     ("3-byte (max 21 hops)", 2)],
+         "note": "Repeaters with firmware older than 1.14 drop 2-byte and 3-byte messages."},
         {"title": "Flood scope (region)", "name": "flood_scope", "ui": "textarea",
          "placeholder": "empty = no scope", "empty": "off (unscoped)",
          "note": "The region your messages, adverts and requests are flooded in, as current "

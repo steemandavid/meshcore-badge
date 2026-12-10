@@ -228,6 +228,26 @@ def test_route_names():
     print("route names: ok")
 
 
+def test_learned_route_hash_size():
+    """Two 1-byte hops and one 2-byte hop have the same bytes, but are different routes."""
+    import io
+    from contextlib import redirect_stdout
+    m = _fresh()
+    _assert(m.add_contact(SRV, "REP", 2)[0])
+    path = bytes.fromhex("72b5")
+    for raw in (encode_path_len(2, 1), encode_path_len(1, 2)):
+        m._learn_path({"pubkey": SRV_PUB, "path": path, "path_len_raw": raw})
+        _assert(m._route(m.get_contact(SRV))[1:] == (raw, path), raw)
+    e = m._server_entry(SRV)
+    e["path"] = None
+    out = io.StringIO()
+    with redirect_stdout(out):
+        m._answer_in_path({"pubkey": SRV_PUB, "path": path, "path_len_raw": encode_path_len(1, 2),
+                           "extra": b""})
+    _assert("(1 hop)" in out.getvalue(), out.getvalue())
+    print("learned route hash size: ok")
+
+
 def _cli_reply(text, ts):
     reply = struct.pack("<IB", ts, rq.TXT_TYPE_CLI_DATA << 2) + text
     return MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_TXT_MSG), encode_path_len(0), b"",

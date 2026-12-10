@@ -264,9 +264,12 @@ def test_path_hash_mode():
     from mcbadge_packet import encode_path_len
     mm.reset_desktop_prefs()
     m, c = _setup()
-    _assert(m._flood_len() == encode_path_len(0, 1), "1-byte hashes by default")
-    _assert(_ask(c, bytes([cp.CMD_SET_PATH_HASH_MODE, 0, 1])) == [bytes([0])])
-    _assert(m._flood_len() == encode_path_len(0, 2) and m._route(None)[1] == encode_path_len(0, 2))
+    _assert(m._flood_len() == encode_path_len(0, 2), "2-byte hashes by default")
+    for mode in (0, 2, 1):
+        _assert(_ask(c, bytes([cp.CMD_SET_PATH_HASH_MODE, 0, mode])) == [bytes([0])])
+        _assert(m.get_setting("path_hash_mode") == mode)
+        want = encode_path_len(0, mode + 1)
+        _assert(m._flood_len() == want and m._route(None)[1] == want, mode)
     _assert(_ask(c, bytes([cp.CMD_SET_PATH_HASH_MODE, 0, 3])) == [bytes([1, 6])])
     info = _ask(c, bytes([cp.CMD_DEVICE_QUERY, 3]))[0]
     _assert(info[-1] == 1, "the device info reports the mode")

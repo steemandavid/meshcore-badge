@@ -2524,10 +2524,12 @@ class MeshCoreManager:
         if contact is None:
             return
         path = dec.get("path") or b""
-        if contact.get("path") == path:
+        path_raw = dec.get("path_len_raw", len(path))
+        # the same bytes can be another route: two 1-byte hops or one 2-byte hop
+        if contact.get("path") == path and (not path or (contact.get("path_raw") or len(path)) == path_raw):
             return
         contact["path"] = path
-        contact["path_raw"] = dec.get("path_len_raw", len(path))
+        contact["path_raw"] = path_raw
         hops = dec.get("path_len_raw", 0) & 63
         if not path:
             print("MeshCore: %s is in direct range (0 hops) -- DMs stay flooded, they are "
@@ -4024,8 +4026,9 @@ class MeshCoreManager:
             # the route our flooded request took: the next one can go along it directly
             e["path"] = path
             e["path_raw"] = dec.get("path_len_raw", len(path))
+            hops = e["path_raw"] & 63
             print("MeshCore: learned route to %s (%d hop%s)" % (
-                e.get("name") or pub_hex[:2], len(path), "" if len(path) == 1 else "s"))
+                e.get("name") or pub_hex[:2], hops, "" if hops == 1 else "s"))
         self._dispatch_response(pub_hex, dec["extra"])
 
     def _dispatch_response(self, pub_hex, pt):

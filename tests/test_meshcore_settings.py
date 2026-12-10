@@ -56,6 +56,17 @@ class FakePrefs:
         return Ed()
 
 
+def test_path_hash_mode():
+    p = FakePrefs()
+    s = ms.Settings(p)
+    _assert(s.get("path_hash_mode") == 1, "2-byte hashes unless chosen otherwise")
+    _assert(s.set("path_hash_mode", 0) == (True, None))
+    _assert(ms.Settings(p).get("path_hash_mode") == 0, "a chosen 1-byte survives the 2-byte default")
+    _assert(s.set("path_hash_mode", 2)[0] and not s.set("path_hash_mode", 3)[0])
+    _assert(s.get("path_hash_mode") == 2)
+    print("  ok: path hash size")
+
+
 def test_defaults():
     s = ms.Settings(FakePrefs())
     _assert(s.get("dm_attempts") == 4)
