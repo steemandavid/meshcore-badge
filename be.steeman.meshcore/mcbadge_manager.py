@@ -270,6 +270,8 @@ INTENT_FACTORY = None
 
 MESHCORE_APP = "be.steeman.meshcore"
 NICKNAME_PREFS = MESHCORE_APP
+WIFI_CATCHUP_AFTER_S = 30   # the OS's own auto-connect had its chance by then
+WIFI_CATCHUP_TRIES = 5
 
 # Marks that the one-time "coprocessor too old -> radio service off" migration has run, so
 # it cannot fire twice and override a user who re-enables the service deliberately.
@@ -313,6 +315,7 @@ class MeshCoreManager:
         self._ble_failed = False
         self._ble_low_memory = False
         self._wifi_held = False     # we hold MicroPythonOS's WiFi busy flag (phone link on)
+        self._wifi_catchup = [WIFI_CATCHUP_AFTER_S, 0]   # [next try (uptime s), tries]; None = done
         self._wifi_wait = False     # the link waits: WiFi is busy with something right now
         self._ble_mem_note_ms = None
         self._jobs = []                 # work that found no thread of its own (_spawn)
@@ -1926,6 +1929,7 @@ class MeshCoreManager:
                         self._flush_server_names()
                         self._maybe_auto_advert()
                         self._maybe_apply_retention()
+                        self._maybe_wifi_catchup()
                         time.sleep(0.02)   # portable (MicroPython + CPython)
                     else:
                         time.sleep_ms(2)   # never spin: the badge has other threads to run
@@ -2051,6 +2055,45 @@ class MeshCoreManager:
         if self._companion is not None:
             self._companion.close()
             self._companion = None
+
+    def _maybe_wifi_catchup(self):
+        """Do the OS's WiFi auto-connect when its boot service could not (MicroPythonOS 0.23.1
+        fails to start WifiBootService with "can't create thread" on some boots): no WiFi, so no
+        NTP and the clock stays in 2000. From the worker's idle time, WIFI_CATCHUP_AFTER_S after
+        the start, then once a minute, at most WIFI_CATCHUP_TRIES times; only with saved networks,
+        the phone link off (it needs the RAM WiFi takes) and WiFi not busy. On its own thread:
+        a connect blocks for up to 13 s, which the radio worker cannot spare. A successful connect
+        syncs the time (WifiService.connect)."""
+        state = self._wifi_catchup
+        if state is None or simulation_mode:
+            return
+        up = self._uptime_s()
+        if up < state[0]:
+            return
+        state[0] = up + 60
+        try:
+            from mpos.net.wifi_service import WifiService
+            if (self.get_setting("companion") or self._wifi_held or state[1] >= WIFI_CATCHUP_TRIES
+                    or not WifiService.get_saved_networks()):
+                self._wifi_catchup = None
+                return
+            if WifiService.wifi_busy:
+                return                           # the OS is connecting (or scanning) right now
+            import network
+            if network.WLAN(network.STA_IF).isconnected():
+                self._wifi_catchup = None
+                return
+            state[1] += 1
+            import _thread
+            try:
+                from mpos import TaskManager
+                _thread.stack_size(TaskManager.good_stack_size())
+            except Exception:
+                pass
+            _thread.start_new_thread(WifiService.auto_connect, ())
+            print("MeshCore: WiFi was not connected at boot, auto-connect started (try %d)" % state[1])
+        except Exception as e:
+            print("MeshCore: WiFi catch-up:", repr(e))
 
     def _hold_wifi(self, on):
         """Claim (on) or release MicroPythonOS's WiFi busy flag. Claiming touches no hardware:

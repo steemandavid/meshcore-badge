@@ -34,27 +34,27 @@ def test_format_path():
 
 
 def test_build_reply():
-    r = ar.build_reply("received in Dendermonde", 3, b"\x2f\x5b\x33", 1, snr=7.5)
-    _assert(r == "received in Dendermonde: 3 hops, path 2f,5b,33, SNR 7.5dB", r)
+    r = ar.build_reply("ack Dendermonde", 7, b"\x2f\x5b\x33\x01\x02\x03\x04", 1, snr=7.5,
+                       mention="Bob")
+    _assert(r == "@[Bob] ack Dendermonde 7 hops 2f,5b,33,01,02,03,04", r)
     r = ar.build_reply("", 1, b"\x2f\x4a", 2, snr=-3.0, mention="Bob")
-    _assert(r == "@[Bob] received: 1 hop, path 2f4a, SNR -3dB", r)
-    r = ar.build_reply("received in Dendermonde", 0, b"", 1, snr=10.25)
-    _assert(r == "received in Dendermonde: heard directly, no repeaters, SNR 10.2dB"
-            or r == "received in Dendermonde: heard directly, no repeaters, SNR 10.3dB", r)
+    _assert(r == "@[Bob] ack 1 hop 2f4a", r)
+    r = ar.build_reply("ack Dendermonde", 0, b"", 1, snr=10.25)
+    _assert(r == "ack Dendermonde 0 hops", r)
     r = ar.build_reply("x", 0, b"", 1, direct=True)
-    _assert(r == "x: direct route, hops unknown", r)
+    _assert(r == "x direct route", r)
     # too long: the path is cut first, ending in "..."
     path = bytes(range(0x10, 0x10 + 40))
-    r = ar.build_reply("received in Dendermonde", 40, path, 1, snr=5, room=80)
-    _assert(len(r) <= 80 and r.startswith("received in Dendermonde: 40 hops, path 10,11,")
-            and r.endswith(",..., SNR 5dB"), r)
-    r = ar.build_reply("received in Dendermonde", 40, path, 1, snr=5, room=20)
+    r = ar.build_reply("ack Dendermonde", 40, path, 1, snr=5, room=60)
+    _assert(len(r) <= 60 and r.startswith("ack Dendermonde 40 hops 10,11,")
+            and r.endswith(",..."), r)
+    r = ar.build_reply("ack Dendermonde", 40, path, 1, snr=5, room=20)
     _assert(len(r) <= 20, r)
     print("build_reply: ok")
 
 
 def test_clean_text():
-    _assert(ar.clean_text("  received\n in   Dendermonde ") == "received in Dendermonde")
+    _assert(ar.clean_text("  ack\n   Dendermonde ") == "ack Dendermonde")
     _assert(len(ar.clean_text("x" * 100)) == ar.MAX_TEXT)
     _assert(ar.clean_text(None) == "")
     print("clean_text: ok")
@@ -95,15 +95,15 @@ def test_off_by_default():
 def test_channel_answer():
     m = _fresh()
     _assert(m.set_setting("test_reply", True)[0])
-    _assert(m.set_setting("test_reply_text", " received in  Dendermonde ")[0])
-    _assert(m.get_setting("test_reply_text") == "received in Dendermonde")
+    _assert(m.set_setting("test_reply_text", " ack  Dendermonde ")[0])
+    _assert(m.get_setting("test_reply_text") == "ack Dendermonde")
     m._ingest(_incoming("hello"), rssi=-80, snr=6.0)
     _assert(not m._auto_replies)
     m._ingest(_incoming("Test from Gent", ts=1010), rssi=-80, snr=6.5)
     _assert(len(m._auto_replies) == 1, m._auto_replies)
     due, kind, chat, reply, who = m._auto_replies[0]
     _assert(kind == "ch" and chat == "Public", (kind, chat))
-    _assert(reply == "@[Bob] received in Dendermonde: 2 hops, path 2f,5b, SNR 6.5dB", reply)
+    _assert(reply == "@[Bob] ack Dendermonde 2 hops 2f,5b", reply)
     # not due yet: nothing goes out
     m._auto_reply_tick()
     _assert(len(m._auto_replies) == 1 and not m._tx_queue)
@@ -116,8 +116,7 @@ def test_channel_answer():
     _assert(not m._auto_replies)
     # someone else: answered
     m._ingest(_incoming("test", sender="Alice", path=b"", ts=1110), rssi=-60, snr=9.0)
-    _assert(m._auto_replies[-1][3] == "@[Alice] received in Dendermonde: heard directly, "
-                                      "no repeaters, SNR 9dB", m._auto_replies)
+    _assert(m._auto_replies[-1][3] == "@[Alice] ack Dendermonde 0 hops", m._auto_replies)
     print("channel answer: ok")
 
 
@@ -148,7 +147,7 @@ def test_pending_cap():
 def test_dm_answer():
     m = _fresh()
     m.set_setting("test_reply", True)
-    m.set_setting("test_reply_text", "received in Dendermonde")
+    m.set_setting("test_reply_text", "ack Dendermonde")
     sent = []
     m.send_dm = lambda pub, text: sent.append((pub, text)) or (True, None)
     pkt = MeshCorePacket.parse(_incoming("x", path=b"\x2f\x4a\x5b\x11"))
@@ -157,8 +156,7 @@ def test_dm_answer():
     _assert(m._maybe_auto_reply("dm", "ab" * 32, "Bob", "test", pkt))
     _flush(m)
     _assert(len(sent) == 1 and sent[0][0] == "ab" * 32, sent)
-    _assert(sent[0][1] in ("received in Dendermonde: 2 hops, path 2f4a,5b11, SNR 4.2dB",
-                           "received in Dendermonde: 2 hops, path 2f4a,5b11, SNR 4.3dB"), sent)
+    _assert(sent[0][1] == "ack Dendermonde 2 hops 2f4a,5b11", sent)
     print("dm answer: ok")
 
 
@@ -175,31 +173,32 @@ def test_delay_slots():
 
 
 def test_answered_by_team():
-    t = "received in Dendermonde"
-    _assert(ar.answered_by_team("@[Bob] received in Dendermonde: 2 hops, path 2f,5b", t) == "Bob")
-    _assert(ar.answered_by_team("@[Bob Smith] received in Dendermonde: heard directly", t)
-            == "Bob Smith")
-    _assert(ar.answered_by_team("@[Bob] received in Gent: 2 hops", t) is None)
-    _assert(ar.answered_by_team("@[Bob] received in Dendermonde", t) is None)
-    _assert(ar.answered_by_team("received in Dendermonde: 2 hops", t) is None)
-    _assert(ar.answered_by_team("@[Bob] received: 1 hop, path 2f", "") == "Bob")
-    _assert(ar.answered_by_team("@[] received: 1 hop", "") is None)
+    t = "ack Dendermonde"
+    _assert(ar.answered_by_team("@[Bob] ack Dendermonde 2 hops 2f,5b", t) == "Bob")
+    _assert(ar.answered_by_team("@[Bob Smith] ack Dendermonde 0 hops", t) == "Bob Smith")
+    _assert(ar.answered_by_team("@[Bob] ack Dendermonde direct route", t) == "Bob")
+    _assert(ar.answered_by_team("@[Bob] ack Gent 2 hops", t) is None)
+    _assert(ar.answered_by_team("@[Bob] ack Dendermonde-Oost 2 hops", t) is None)
+    _assert(ar.answered_by_team("@[Bob] ack Dendermonde", t) is None)
+    _assert(ar.answered_by_team("ack Dendermonde 2 hops", t) is None)
+    _assert(ar.answered_by_team("@[Bob] ack 1 hop 2f", "") == "Bob")
+    _assert(ar.answered_by_team("@[] ack 1 hop", "") is None)
     print("answered by team: ok")
 
 
 def test_team_mate_answers_first():
     m = _fresh()
     m.set_setting("test_reply", True)
-    m.set_setting("test_reply_text", "received in Dendermonde")
+    m.set_setting("test_reply_text", "ack Dendermonde")
     m._ingest(_incoming("test", sender="Bob", ts=5000), rssi=-80, snr=6.0)
     m._ingest(_incoming("test", sender="Alice", ts=5001), rssi=-80, snr=6.0)
     _assert(len(m._auto_replies) == 2)
     # another town's answer does not stop ours
-    m._ingest(_incoming("@[Bob] received in Gent: 1 hop, path 33", sender="gent_badge", ts=5005),
+    m._ingest(_incoming("@[Bob] ack Gent 1 hop 33", sender="gent_badge", ts=5005),
               rssi=-80, snr=6.0)
     _assert(len(m._auto_replies) == 2)
     # a team mate answered Bob: our answer to Bob is dropped, the one to Alice stays
-    m._ingest(_incoming("@[Bob] received in Dendermonde: 2 hops, path 2f,5b, SNR 6dB",
+    m._ingest(_incoming("@[Bob] ack Dendermonde 2 hops 2f,5b",
                         sender="badge_3bab", ts=5006), rssi=-80, snr=6.0)
     _assert([r[4] for r in m._auto_replies] == ["Alice"], m._auto_replies)
     # Bob's test reaching us again later (other route, new message): not answered either

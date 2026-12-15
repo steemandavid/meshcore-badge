@@ -2,10 +2,10 @@
 
 People send "test" to a channel (or to a contact) to see whether the mesh carries their
 message. With the setting "test_reply" on, the badge answers such a message with where it was
-heard, how many repeaters it came through, their hashes and the signal of the last hop, e.g.
-"@[Bob] received in Dendermonde: 2 hops, path 2f,5b, SNR 7.5dB".
+heard, how many repeaters it came through and their hashes, e.g.
+"@[Bob] ack Dendermonde 2 hops 2f,5b".
 
-Only one answer per test on a channel: badges with the same answer text ("received in
+Only one answer per test on a channel: badges with the same answer text ("ack
 Dendermonde") are one team. Each waits a delay of its own before it answers (reply_delay_ms:
 a slot picked by its node hash, plus a little randomness), and a badge that hears a team mate's
 answer to the same sender first drops its own (answered_by_team). A DM goes to one node only,
@@ -17,7 +17,7 @@ queue of replies) and sends them.
 """
 
 WORD = "test"
-DEFAULT_TEXT = "received"     # the reply when "test_reply_text" is empty
+DEFAULT_TEXT = "ack"     # the reply when "test_reply_text" is empty
 MAX_TEXT = 40                 # characters of the user's own part of the reply
 PER_SENDER_S = 60             # one reply per sender and chat per this many seconds
 GAP_MS = 3000                 # between two replies
@@ -63,16 +63,20 @@ def reply_delay_ms(node_hash, rand_byte, dm=False):
 
 def answered_by_team(text, own_text):
     """The name a channel message answers when it is a test answer with the same answer text
-    as ours (a team mate's: "@[Bob] received in Dendermonde: 2 hops, ..."), else None."""
+    as ours (a team mate's: "@[Bob] ack Dendermonde 2 hops 2f,5b"), else None."""
     text = text or ""
     if not text.startswith("@["):
         return None
     end = text.find("] ")
     if end < 3:
         return None
-    head = clean_text(own_text) or DEFAULT_TEXT
-    if not text[end + 2:].startswith(head + ":"):
+    head = (clean_text(own_text) or DEFAULT_TEXT) + " "
+    rest = text[end + 2:]
+    if not rest.startswith(head):
         return None
+    rest = rest[len(head):]
+    if not (rest[:1].isdigit() or rest.startswith("direct")):
+        return None                  # "ack Dendermonde-Oost ...": another team's text
     return text[2:end]
 
 
@@ -92,43 +96,35 @@ def clean_text(value):
 
 def build_reply(text, hops, path=b"", hash_size=1, snr=None, direct=False, mention=None,
                 room=None):
-    """The reply to a test message.
+    """The reply to a test message: "@[Bob] ack Dendermonde 3 hops 2f,5b,33".
 
-    text: the user's part ("received in Dendermonde"), "" = DEFAULT_TEXT. hops/path/hash_size:
-    the received copy's path. direct: it came by a direct route, which uses up its path on the
-    way, so the hops are not known. mention: the sender's name on a channel (the reply starts
-    with "@[name]", which MeshCore apps show as a mention). room: bytes the reply may take; a
-    path that does not fit is cut, ending in "..."."""
+    text: the user's part ("ack Dendermonde"), "" = DEFAULT_TEXT. hops/path/hash_size: the
+    received copy's path ("0 hops" when heard directly). direct: it came by a direct route,
+    which uses up its path on the way, so the hops are not known ("direct route"). snr is not
+    in the reply. mention: the sender's name on a channel (the reply starts with "@[name]",
+    which MeshCore apps show as a mention). room: bytes the reply may take; a path that does
+    not fit is cut, ending in "..."."""
     head = clean_text(text) or DEFAULT_TEXT
     if mention:
         head = "@[%s] %s" % (mention, head)
     if direct:
-        route = "direct route, hops unknown"
-        hops_txt = None
-    elif not hops:
-        route = "heard directly, no repeaters"
-        hops_txt = None
+        out = "%s direct route" % head
     else:
+        hops = int(hops or 0)
         hops_txt = "%d hop%s" % (hops, "" if hops == 1 else "s")
-        route = format_path(path, hash_size)
-    tail = "" if snr is None else ", SNR %sdB" % _num(snr)
-    if hops_txt is None:
-        out = "%s: %s%s" % (head, route, tail)
-    else:
-        out = "%s: %s, path %s%s" % (head, hops_txt, route, tail)
-    if room is None or len(out.encode("utf-8")) <= room:
+        route = format_path(path, hash_size) if hops else ""
+        out = ("%s %s %s" % (head, hops_txt, route)) if route else ("%s %s" % (head, hops_txt))
+        if room is not None and len(out.encode("utf-8")) > room and route:
+            # too long: shorten the path from the end
+            hashes = route.split(",")
+            while len(hashes) > 1:
+                hashes.pop()
+                out = "%s %s %s,..." % (head, hops_txt, ",".join(hashes))
+                if len(out.encode("utf-8")) <= room:
+                    return out
+            out = "%s %s" % (head, hops_txt)
+    if room is None:
         return out
-    # too long: shorten the path from the end, then drop the signal, then cut the head
-    if hops_txt is not None:
-        hashes = route.split(",")
-        while len(hashes) > 1:
-            hashes.pop()
-            out = "%s: %s, path %s,...%s" % (head, hops_txt, ",".join(hashes), tail)
-            if len(out.encode("utf-8")) <= room:
-                return out
-        out = "%s: %s%s" % (head, hops_txt, tail)
-        if len(out.encode("utf-8")) <= room:
-            return out
     while out and len(out.encode("utf-8")) > room:
         out = out[:-1]
     return out

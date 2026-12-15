@@ -54,8 +54,8 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   off by default; a channel can have its own (channel menu, Flood scope). Message details show
   the repeaters a message came through, by name where known.
 - **Answer test messages** — off by default (Messaging settings). A message with the word "test" gets
-  an answer on its channel or as a DM: `@[Bob] received in Dendermonde: 2 hops, path 2f,5b,33, SNR 7.5dB`
-  (the text before the colon is yours to set). Badges with the same answer text are a team: on a
+  an answer on its channel or as a DM: `@[Bob] ack Dendermonde 2 hops 2f,5b,33`
+  (the text before the hop count is yours to set, "ack" when empty). Badges with the same answer text are a team: on a
   channel each waits its own slot, and one that hears a team mate answer first stays quiet.
 - **Quiet hours** — no buzzer between two hours of the day. Times on screen and quiet hours follow
   the time zone chosen in the MicroPythonOS settings (Settings, Timezone).
