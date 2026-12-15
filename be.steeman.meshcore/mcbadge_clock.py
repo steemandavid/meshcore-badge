@@ -16,7 +16,9 @@ Nothing here touches hardware, so it is tested on the desktop.
 # Everything before 2023-11-14 is "not a real time": an unset clock, a packet from one, or a
 # damaged packet. (The uptime of a badge would take 54 years to reach it.)
 MIN_REAL_EPOCH = 1699920000
-MAX_SKEW_S = 5             # two adverts count as agreeing when their offsets are this close
+MAX_SKEW_S = 120           # two adverts count as agreeing when their offsets are this close:
+                           # node clocks in the field are tens of seconds apart (5 s never
+                           # agreed in two days, 2026-12-15); 10 minutes off still does not
 AGREE_NEEDED = 2
 MAX_OFFSET_AGE_S = 3 * 24 * 3600    # an offset is trusted for this long without a new advert
 
@@ -155,11 +157,11 @@ class Clock:
             return False
         offset = advert_ts - uptime_s
         if self.offset_s is not None and abs(offset - self.offset_s) <= MAX_SKEW_S:
-            self.offset_s, self.offset_uptime = offset, uptime_s     # refreshed
+            self.offset_uptime = uptime_s    # confirmed; kept steady, not moved to each node's clock
             return False
         for other, who in self._samples:
             if abs(offset - other) <= MAX_SKEW_S and (source is None or who != source):
-                self.offset_s, self.offset_uptime = offset, uptime_s
+                self.offset_s, self.offset_uptime = (offset + other) // 2, uptime_s
                 self._samples = []
                 return True
         # one sample per source: a node's newer advert replaces its older one

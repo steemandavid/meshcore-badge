@@ -33,7 +33,7 @@ def test_offset_needs_two_adverts_that_agree():
     _assert(not c.observe(base + 130 + 600, 130, 130))       # a node whose clock is 10 min off
     _assert(c.now(130, 130) is None)
     _assert(c.observe(base + 131, 131, 131))                 # a second node agrees with the first
-    _assert(c.now(131, 131) == base + 131)
+    _assert(abs(c.now(131, 131) - (base + 131)) <= 1)
     _assert(abs(c.now(5000, 5000) - (base + 5000)) <= 1)
     print("offset from adverts: ok")
 
@@ -171,8 +171,19 @@ def test_one_node_alone_does_not_set_the_time():
     _assert(not c.observe(base + 160, 160, 160, "aa"))      # the same node again: not enough
     _assert(c.now(170, 170) is None)
     _assert(c.observe(base + 200, 200, 200, "bb"))          # a second node agrees
-    _assert(c.now(210, 210) == base + 210)
+    _assert(abs(c.now(210, 210) - (base + 210)) <= 1)
     print("one node alone: ok")
+
+
+def test_field_clocks_a_minute_apart_agree():
+    # badge #2, 2026-12-15: three nodes 49 to 110 s apart never agreed within 5 s
+    c = mc.Clock()
+    _assert(not c.observe(1797363586 + 500, 500, 500, "99"))
+    _assert(c.observe(1797363635 + 600, 600, 600, "72"))
+    _assert(abs(c.now(700, 700) - (1797363610 + 700)) <= 1)      # the midpoint of the two
+    c.observe(1797363696 + 800, 800, 800, "06")                    # a third: confirms, no jump
+    _assert(abs(c.now(900, 900) - (1797363610 + 900)) <= 1 and c.offset_uptime == 800)
+    print("field clocks a minute apart: ok")
 
 
 def test_the_phone_sets_the_time():
