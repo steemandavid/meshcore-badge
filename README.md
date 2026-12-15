@@ -53,6 +53,10 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
 - **Flood scope** — send floods inside a region (transport codes), as current MeshCore apps do;
   off by default; a channel can have its own (channel menu, Flood scope). Message details show
   the repeaters a message came through, by name where known.
+- **Answer test messages** — off by default (Messaging settings). A message with the word "test" gets
+  an answer on its channel or as a DM: `@[Bob] received in Dendermonde: 2 hops, path 2f,5b,33, SNR 7.5dB`
+  (the text before the colon is yours to set). Badges with the same answer text are a team: on a
+  channel each waits its own slot, and one that hears a team mate answer first stays quiet.
 - **Quiet hours** — no buzzer between two hours of the day. Times on screen and quiet hours follow
   the time zone chosen in the MicroPythonOS settings (Settings, Timezone).
 - **Automatic contacts** — a chat node heard within N hops becomes a contact by itself.
@@ -167,6 +171,7 @@ be.steeman.meshcore/          # the app payload — exactly what ships in the .m
   mcbadge_ui.py             # shared UI building blocks (rows, dialogs)
   mcbadge_manager.py        # radio owner + background service (singleton)
   mcbadge_scope.py          # flood scope: region keys and transport codes
+  mcbadge_autoreply.py      # answers to test messages: matching, reply text, team slots
   mcbadge_trace.py          # routes typed by hand, TRACE (ping a route, SNR per hop)
   mcbadge_geo.py            # distance and direction between positions
   mcbadge_req.py            # requests to repeaters and room servers (login, status, telemetry, neighbours)

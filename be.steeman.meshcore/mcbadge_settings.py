@@ -8,6 +8,7 @@ Values are only accepted when they are valid: a corrupt or hand-edited preferenc
 never leave the app with, say, zero send attempts or an advert every minute.
 """
 
+import mcbadge_autoreply
 import mcbadge_presets
 import mcbadge_scope
 
@@ -66,6 +67,11 @@ DEFAULTS = {
     # Our position goes in our adverts (when one is set); the phone app's "advert location
     # policy" switches it (CMD_SET_OTHER_PARAMS)
     "advert_position": (bool, True),
+    # Answer a message holding the word "test" with where it was heard, its hops and path
+    # (mcbadge_autoreply). Off by default: it transmits by itself.
+    "test_reply": (bool, False),
+    # The start of that answer, e.g. "received in Dendermonde"; "" = "received"
+    "test_reply_text": (str, ""),
 }
 
 MAX_QUICK_MESSAGES = 12
@@ -230,6 +236,12 @@ class Settings:
                 if default is None:
                     raise
                 return default
+        if name == "test_reply_text":
+            if value is not None and not isinstance(value, str):
+                if default is None:
+                    raise ValueError("must be text")
+                return default
+            return mcbadge_autoreply.clean_text(value)
         if name == "quick_messages":
             return clean_quick_messages(value, default)
         if name == "preset":

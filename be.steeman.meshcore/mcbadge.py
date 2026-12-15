@@ -1564,6 +1564,18 @@ def message_items():
         {"title": "Contacts", "name": "max_contacts", "ui": "slider", "min": 10, "max": 300,
          "help": "at most",
          "note": "A full list takes no new contacts (also not automatically): remove one first."},
+        {"title": "Answer test messages", "name": "test_reply", "ui": "radiobuttons",
+         "options": [("On", True), ("Off", False)],
+         "help": "with hops and path",
+         "note": "Answer a message with the word \"test\" in it, on its channel or to the "
+                 "contact, with its hops, the repeaters it came through and its SNR, e.g. "
+                 "\"received in Dendermonde: 2 hops, path 2f,5b, SNR 7.5dB\". Once a minute "
+                 "per sender; not on muted channels. Badges with the same answer text are a "
+                 "team: on a channel only the first of them answers."},
+        {"title": "Test answer text", "name": "test_reply_text", "ui": "textarea",
+         "placeholder": "received in Dendermonde", "empty": "received",
+         "note": "The start of the answer, before the hops and path. Empty: \"received\". "
+                 "Give all your badges the same text: then only one of them answers a test."},
     ]
 
 

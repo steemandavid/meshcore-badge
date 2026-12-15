@@ -54,6 +54,7 @@ import mcbadge_req      # noqa: F401
 import mcbadge_rptcfg
 import mcbadge_companion
 import mcbadge_ble
+import mcbadge_autoreply
 
 # The radio parameters come from the settings (a MeshCore preset, or custom values; see
 # mcbadge_presets). This is the default: EU/UK (Narrow), the MeshCore configuration used in
@@ -341,6 +342,9 @@ class MeshCoreManager:
         self._repeater_heard = False             # heard a packet that travelled via a repeater
         self._recent = {}                        # (msg key) -> timestamp, to spot resends
         self._recent_order = []                  # key FIFO, to cap _recent
+        self._auto_replies = []                  # answers to test messages, waiting to go out
+        self._auto_reply_last = {}               # (chat, sender) -> ms of its last answer
+        self._auto_reply_sent_ms = None          # when the last answer went out
         self._keygen_running = False             # a first-run keygen thread is working
         self._bringup_in_progress = False        # guard: one radio bring-up thread at a time
         self._bringup_again = False             # settings changed during a bring-up: redo it
@@ -1906,6 +1910,11 @@ class MeshCoreManager:
                         did_app = True
                     # 6) Idle: retries, flushing the histories, adverts, retention.
                     if not did_rx and not did_proc and not did_tx and not did_app:
+                        if self._auto_replies:
+                            try:
+                                self._auto_reply_tick()
+                            except Exception as e:
+                                print("MeshCoreManager: auto reply error:", repr(e))
                         if self._retries:
                             try:
                                 self._retry_tick()
@@ -2325,7 +2334,93 @@ class MeshCoreManager:
         if not muted:            # a muted channel keeps its messages, but stays quiet
             self._post_notification(decoded["channel"], msg)
             self._flash_leds("channel")
+        if not self._note_team_answer(decoded["channel"], msg["sender"], msg["text"]) and not muted:
+            self._maybe_auto_reply("ch", decoded["channel"], msg["sender"], msg["text"], pkt)
         return True
+
+    # --- answering test messages (setting "test_reply") ----------------------- #
+    def _note_team_answer(self, channel, sender, text):
+        """Another badge with our answer text answered a test on this channel: drop our own
+        answer to that sender, and do not answer them there for a minute (a test that reaches
+        us only now, through more repeaters, is answered already)."""
+        try:
+            if sender == self.nickname() or not self.get_setting("test_reply"):
+                return False
+            name = mcbadge_autoreply.answered_by_team(text, self.get_setting("test_reply_text"))
+            if name is None:
+                return False
+            self._auto_reply_last[("ch", channel, name)] = self._now_ms()
+            before = len(self._auto_replies)
+            self._auto_replies = [r for r in self._auto_replies
+                                  if not (r[1] == "ch" and r[2] == channel and r[4] == name)]
+            if len(self._auto_replies) < before:
+                print("MeshCore: %s answered the test of %s on %s: ours is dropped"
+                      % (sender, name, channel))
+            return True
+        except Exception as e:
+            print("MeshCore: team answer:", repr(e))
+            return False
+
+    def _maybe_auto_reply(self, kind, chat, sender, text, pkt):
+        """Queue an answer to a message holding the word "test" (mcbadge_autoreply): on the
+        channel it came in on ("ch", channel name) or to the contact ("dm", pubkey_hex). It goes
+        out some seconds later, when the repeaters are done flooding the test itself, and on a
+        channel in this badge's slot, so a team mate that answers first stops it
+        (_note_team_answer); once per sender and chat per minute, a few waiting at most."""
+        try:
+            if not self.get_setting("test_reply") or not mcbadge_autoreply.is_test(text):
+                return False
+            if kind == "ch" and sender == self.nickname():
+                return False
+            key = (kind, chat, sender)
+            last = self._auto_reply_last.get(key)
+            if last is not None and self._ms_since(last) < mcbadge_autoreply.PER_SENDER_S * 1000:
+                print("MeshCore: test from %s answered less than a minute ago" % sender)
+                return False
+            if len(self._auto_replies) >= mcbadge_autoreply.MAX_PENDING:
+                print("MeshCore: too many test answers waiting, %s gets none" % sender)
+                return False
+            room = MAX_TEXT_LEN
+            if kind == "ch":
+                room = min(room, mcbadge_channel.group_text_room(self.nickname()))
+            reply = mcbadge_autoreply.build_reply(
+                self.get_setting("test_reply_text"), pkt.path_hash_count(),
+                bytes(pkt.path or b""), pkt.path_hash_size(), snr=pkt.snr,
+                direct=pkt.is_route_direct(), mention=sender if kind == "ch" else None,
+                room=room)
+            due = self._now_ms() + mcbadge_autoreply.reply_delay_ms(
+                self.node_id(), self._rand_byte(), dm=(kind == "dm"))
+            self._auto_reply_last[key] = self._now_ms()
+            while len(self._auto_reply_last) > 32:
+                self._auto_reply_last.pop(next(iter(self._auto_reply_last)))
+            self._auto_replies.append((due, kind, chat, reply, sender))
+            print("MeshCore: answering the test of %s: %s" % (sender, reply))
+            return True
+        except Exception as e:
+            print("MeshCore: auto reply:", repr(e))
+            return False
+
+    def _auto_reply_tick(self):
+        """Send a waiting answer that is due, at most one per GAP_MS."""
+        if (self._auto_reply_sent_ms is not None
+                and self._ms_since(self._auto_reply_sent_ms) < mcbadge_autoreply.GAP_MS):
+            return
+        for item in self._auto_replies:
+            if self._ms_since(item[0]) >= 0:
+                break
+        else:
+            return
+        self._auto_replies.remove(item)
+        _due, kind, chat, reply, _sender = item
+        if not self.get_setting("test_reply"):
+            return                       # switched off while it waited
+        self._auto_reply_sent_ms = self._now_ms()
+        if kind == "ch":
+            ok, err = self.send_group_text(chat, reply), None
+        else:
+            ok, err = self.send_dm(chat, reply)
+        if not ok:
+            print("MeshCore: test answer not sent:", err or "channel or radio not ready")
 
     # --- unread counters (channel name / contact pubkey_hex) ---------------- #
     def _bump_unread(self, key):
@@ -2405,6 +2500,8 @@ class MeshCoreManager:
             self._send_ack(got, pkt)
         except Exception as e:
             print("MeshCore: send ack error:", repr(e))
+        if not dup:
+            self._maybe_auto_reply("dm", pub_hex, name, got["text"], pkt)
         return True
 
     def _contact_candidates(self, src_hash):

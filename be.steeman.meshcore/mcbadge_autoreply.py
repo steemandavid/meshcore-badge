@@ -1,0 +1,145 @@
+"""Automatic answer to test messages: what counts as one, and the reply text.
+
+People send "test" to a channel (or to a contact) to see whether the mesh carries their
+message. With the setting "test_reply" on, the badge answers such a message with where it was
+heard, how many repeaters it came through, their hashes and the signal of the last hop, e.g.
+"@[Bob] received in Dendermonde: 2 hops, path 2f,5b, SNR 7.5dB".
+
+Only one answer per test on a channel: badges with the same answer text ("received in
+Dendermonde") are one team. Each waits a delay of its own before it answers (reply_delay_ms:
+a slot picked by its node hash, plus a little randomness), and a badge that hears a team mate's
+answer to the same sender first drops its own (answered_by_team). A DM goes to one node only,
+so it needs none of this. A badge with another text (another town) still answers: its hops and
+path are other news.
+
+Pure Python, so it is testable on the desktop; the manager keeps the state (rate limits, the
+queue of replies) and sends them.
+"""
+
+WORD = "test"
+DEFAULT_TEXT = "received"     # the reply when "test_reply_text" is empty
+MAX_TEXT = 40                 # characters of the user's own part of the reply
+PER_SENDER_S = 60             # one reply per sender and chat per this many seconds
+GAP_MS = 3000                 # between two replies
+# The wait before an answer on a channel: DELAY_MIN_MS (the repeaters around are still flooding
+# the test itself), then one of SLOTS slots of SLOT_MS picked by the node hash, then up to
+# JITTER_MS. A slot is long enough for a team mate's answer to reach us through a repeater
+# (its airtime, the repeater's random hold-off and its own airtime: about 3 s on EU Narrow), so
+# badges in different slots never both answer. Two in the same slot (1 in SLOTS) can.
+DELAY_MIN_MS = 2500
+SLOTS = 5
+SLOT_MS = 4000
+JITTER_MS = 1000
+DM_DELAY_MS = 2500            # a DM answer: nobody else answers it, so no slot
+MAX_PENDING = 3
+
+
+def is_test(text):
+    """True when `text` holds the word "test" (any case), not as part of a longer word:
+    "Test 123", "#test", "test!" and "test1" count, "testing", "contest" and "attest" do not."""
+    low = (text or "").lower()
+    if low.startswith("@["):
+        # a reply to someone: "@[Test] received ..." must not count (nor start a ping-pong)
+        end = low.find("]")
+        low = low[end + 1:] if end > 0 else low
+    i = low.find(WORD)
+    while i >= 0:
+        before = low[i - 1] if i > 0 else " "
+        end = i + len(WORD)
+        after = low[end] if end < len(low) else " "
+        if not before.isalpha() and not after.isalpha():
+            return True
+        i = low.find(WORD, i + 1)
+    return False
+
+
+def reply_delay_ms(node_hash, rand_byte, dm=False):
+    """Milliseconds to wait before answering: see SLOTS. rand_byte: 0..255."""
+    jitter = (int(rand_byte) & 0xFF) * JITTER_MS // 255
+    if dm:
+        return DM_DELAY_MS + jitter
+    return DELAY_MIN_MS + (int(node_hash or 0) % SLOTS) * SLOT_MS + jitter
+
+
+def answered_by_team(text, own_text):
+    """The name a channel message answers when it is a test answer with the same answer text
+    as ours (a team mate's: "@[Bob] received in Dendermonde: 2 hops, ..."), else None."""
+    text = text or ""
+    if not text.startswith("@["):
+        return None
+    end = text.find("] ")
+    if end < 3:
+        return None
+    head = clean_text(own_text) or DEFAULT_TEXT
+    if not text[end + 2:].startswith(head + ":"):
+        return None
+    return text[2:end]
+
+
+def format_path(path, hash_size=1):
+    """The repeaters' hashes, first to last, as hex separated by commas: "2f,5b,33" (or
+    "2f4a,5b11" with 2-byte hashes). "" for no path."""
+    path = bytes(path or b"")
+    size = max(1, int(hash_size or 1))
+    return ",".join(path[i:i + size].hex() for i in range(0, len(path) - size + 1, size))
+
+
+def clean_text(value):
+    """The user's part of the reply: one line, at most MAX_TEXT characters; "" = default."""
+    text = " ".join(("" if value is None else str(value)).split())
+    return text[:MAX_TEXT].strip()
+
+
+def build_reply(text, hops, path=b"", hash_size=1, snr=None, direct=False, mention=None,
+                room=None):
+    """The reply to a test message.
+
+    text: the user's part ("received in Dendermonde"), "" = DEFAULT_TEXT. hops/path/hash_size:
+    the received copy's path. direct: it came by a direct route, which uses up its path on the
+    way, so the hops are not known. mention: the sender's name on a channel (the reply starts
+    with "@[name]", which MeshCore apps show as a mention). room: bytes the reply may take; a
+    path that does not fit is cut, ending in "..."."""
+    head = clean_text(text) or DEFAULT_TEXT
+    if mention:
+        head = "@[%s] %s" % (mention, head)
+    if direct:
+        route = "direct route, hops unknown"
+        hops_txt = None
+    elif not hops:
+        route = "heard directly, no repeaters"
+        hops_txt = None
+    else:
+        hops_txt = "%d hop%s" % (hops, "" if hops == 1 else "s")
+        route = format_path(path, hash_size)
+    tail = "" if snr is None else ", SNR %sdB" % _num(snr)
+    if hops_txt is None:
+        out = "%s: %s%s" % (head, route, tail)
+    else:
+        out = "%s: %s, path %s%s" % (head, hops_txt, route, tail)
+    if room is None or len(out.encode("utf-8")) <= room:
+        return out
+    # too long: shorten the path from the end, then drop the signal, then cut the head
+    if hops_txt is not None:
+        hashes = route.split(",")
+        while len(hashes) > 1:
+            hashes.pop()
+            out = "%s: %s, path %s,...%s" % (head, hops_txt, ",".join(hashes), tail)
+            if len(out.encode("utf-8")) <= room:
+                return out
+        out = "%s: %s%s" % (head, hops_txt, tail)
+        if len(out.encode("utf-8")) <= room:
+            return out
+    while out and len(out.encode("utf-8")) > room:
+        out = out[:-1]
+    return out
+
+
+def _num(v):
+    """7.5 -> "7.5", 7.0 -> "7", -3.25 -> "-3.2"."""
+    try:
+        v = round(float(v), 1)
+    except (TypeError, ValueError):
+        return "?"
+    if v == int(v):
+        return "%d" % int(v)
+    return "%.1f" % v
