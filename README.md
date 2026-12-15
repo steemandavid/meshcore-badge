@@ -55,7 +55,7 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   the repeaters a message came through, by name where known.
 - **Answer test messages** — off by default (Messaging settings). A message with the word "test" gets
   an answer on its channel or as a DM: `@[Bob] ack Dendermonde 2 hops 2f,5b,33`
-  (the text before the hop count is yours to set, "ack" when empty). Badges with the same answer text are a team: on a
+  (`0 hops direct` without repeaters; the text before the hop count is yours to set, "ack" when empty). Badges with the same answer text are a team: on a
   channel each waits its own slot, and one that hears a team mate answer first stays quiet.
 - **Quiet hours** — no buzzer between two hours of the day. Times on screen and quiet hours follow
   the time zone chosen in the MicroPythonOS settings (Settings, Timezone).
@@ -89,8 +89,11 @@ screen refreshes around every radio transaction and its watchdog recovers a chip
 silent anyway ([MicroPythonOS#426](https://github.com/MicroPythonOS/MicroPythonOS/issues/426)).
 
 **On the clock:** a badge without WiFi does not know the time. The app derives it from adverts of
-nodes that do (two that have to agree); until then the chat shows no times and retention does
-not count.
+nodes that do (two different nodes within 2 minutes of each other); until then the chat shows no
+times and retention does not count. On MicroPythonOS 0.23.1 the OS's WiFi boot service often fails
+with "can't create thread"; the app then starts the OS's WiFi auto-connect itself 30 s after the
+start (once a minute, at most 5 times; not while the phone link is on), and a connect syncs the
+time over NTP.
 
 ## Why the modules are called `mcbadge_*`
 
