@@ -1598,13 +1598,17 @@ def notify_items():
          "note": "Let other nodes find this badge without tapping Advertise now. Each one is a "
                  "flood, so it is never more often than every 3 hours."},
     ] + [
-        {"title": "Quiet hours: from", "name": "quiet_start", "ui": "dropdown",
+        # A slider, not a dropdown: the open 24-hour list is taller than the screen, and
+        # scrolling it crashed the badge (2026-12-15; display and LoRa share one SPI bus).
+        # The options only give the row its "22:00" text.
+        {"title": "Quiet hours: from", "name": "quiet_start", "ui": "slider", "min": 0, "max": 23,
          "options": [("%02d:00" % h, h) for h in range(24)],
          "help": "same as 'until' = off",
-         "note": "Between these hours a message does not raise a system notification, so the "
-                 "buzzer stays quiet. The LEDs still flash."},
-        {"title": "Quiet hours: until", "name": "quiet_end", "ui": "dropdown",
-         "options": [("%02d:00" % h, h) for h in range(24)]},
+         "note": "The hour (0 to 23) from which a message does not raise a system notification, "
+                 "so the buzzer stays quiet. The LEDs still flash. Same as 'until' = off."},
+        {"title": "Quiet hours: until", "name": "quiet_end", "ui": "slider", "min": 0, "max": 23,
+         "options": [("%02d:00" % h, h) for h in range(24)],
+         "note": "The hour (0 to 23) at which the quiet hours end."},
         {"title": "Add nearby chat nodes", "name": "auto_add_hops", "ui": "dropdown",
          "options": [("Off", 0), ("In direct range", 1), ("Up to 1 hop away", 2),
                      ("Up to 2 hops away", 3), ("Up to 3 hops away", 4), ("Up to 5 hops away", 5)],
