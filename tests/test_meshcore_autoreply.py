@@ -40,7 +40,7 @@ def test_build_reply():
     r = ar.build_reply("", 1, b"\x2f\x4a", 2, snr=-3.0, mention="Bob")
     _assert(r == "@[Bob] ack 1 hop 2f4a", r)
     r = ar.build_reply("ack Dendermonde", 0, b"", 1, snr=10.25)
-    _assert(r == "ack Dendermonde 0 hops", r)
+    _assert(r == "ack Dendermonde 0 hops direct", r)
     r = ar.build_reply("x", 0, b"", 1, direct=True)
     _assert(r == "x direct route", r)
     # too long: the path is cut first, ending in "..."
@@ -116,7 +116,7 @@ def test_channel_answer():
     _assert(not m._auto_replies)
     # someone else: answered
     m._ingest(_incoming("test", sender="Alice", path=b"", ts=1110), rssi=-60, snr=9.0)
-    _assert(m._auto_replies[-1][3] == "@[Alice] ack Dendermonde 0 hops", m._auto_replies)
+    _assert(m._auto_replies[-1][3] == "@[Alice] ack Dendermonde 0 hops direct", m._auto_replies)
     print("channel answer: ok")
 
 
@@ -175,7 +175,7 @@ def test_delay_slots():
 def test_answered_by_team():
     t = "ack Dendermonde"
     _assert(ar.answered_by_team("@[Bob] ack Dendermonde 2 hops 2f,5b", t) == "Bob")
-    _assert(ar.answered_by_team("@[Bob Smith] ack Dendermonde 0 hops", t) == "Bob Smith")
+    _assert(ar.answered_by_team("@[Bob Smith] ack Dendermonde 0 hops direct", t) == "Bob Smith")
     _assert(ar.answered_by_team("@[Bob] ack Dendermonde direct route", t) == "Bob")
     _assert(ar.answered_by_team("@[Bob] ack Gent 2 hops", t) is None)
     _assert(ar.answered_by_team("@[Bob] ack Dendermonde-Oost 2 hops", t) is None)

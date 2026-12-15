@@ -99,7 +99,7 @@ def build_reply(text, hops, path=b"", hash_size=1, snr=None, direct=False, menti
     """The reply to a test message: "@[Bob] ack Dendermonde 3 hops 2f,5b,33".
 
     text: the user's part ("ack Dendermonde"), "" = DEFAULT_TEXT. hops/path/hash_size: the
-    received copy's path ("0 hops" when heard directly). direct: it came by a direct route,
+    received copy's path ("0 hops direct" when heard without repeaters). direct: it came by a direct route,
     which uses up its path on the way, so the hops are not known ("direct route"). snr is not
     in the reply. mention: the sender's name on a channel (the reply starts with "@[name]",
     which MeshCore apps show as a mention). room: bytes the reply may take; a path that does
@@ -113,6 +113,8 @@ def build_reply(text, hops, path=b"", hash_size=1, snr=None, direct=False, menti
         hops = int(hops or 0)
         hops_txt = "%d hop%s" % (hops, "" if hops == 1 else "s")
         route = format_path(path, hash_size) if hops else ""
+        if not hops:
+            return _fit("%s 0 hops direct" % head, room)     # no repeaters: no path to show
         out = ("%s %s %s" % (head, hops_txt, route)) if route else ("%s %s" % (head, hops_txt))
         if room is not None and len(out.encode("utf-8")) > room and route:
             # too long: shorten the path from the end
@@ -123,6 +125,11 @@ def build_reply(text, hops, path=b"", hash_size=1, snr=None, direct=False, menti
                 if len(out.encode("utf-8")) <= room:
                     return out
             out = "%s %s" % (head, hops_txt)
+    return _fit(out, room)
+
+
+def _fit(out, room):
+    """out cut to room bytes (None: no limit)."""
     if room is None:
         return out
     while out and len(out.encode("utf-8")) > room:
