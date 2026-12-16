@@ -1567,11 +1567,11 @@ def message_items():
         {"title": "Answer test messages", "name": "test_reply", "ui": "radiobuttons",
          "options": [("On", True), ("Off", False)],
          "help": "with hops and path",
-         "note": "Answer a message with the word \"test\" in it, on its channel or to the "
+         "note": "Answer a message with the word \"test\" in it, on the #test channel or to a "
                  "contact, with its hops and the repeaters it came through, e.g. "
                  "\"@[Bob] ack Dendermonde 2 hops 2f,5b\". Once a minute "
                  "per sender; not on muted channels. Badges with the same answer text are a "
-                 "team: on a channel only the first of them answers."},
+                 "team: on #test only the first of them answers. Other channels (also Public) get no answer."},
         {"title": "Test answer text", "name": "test_reply_text", "ui": "textarea",
          "placeholder": "ack Dendermonde", "empty": "ack",
          "note": "The start of the answer, before the hops and path. Empty: \"ack\". "

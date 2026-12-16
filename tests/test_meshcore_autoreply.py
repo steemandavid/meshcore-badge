@@ -6,7 +6,9 @@ Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_autoreply.py
 import mcbadge_autoreply as ar
 import mcbadge_manager
 from mcbadge_manager import MeshCoreManager as M, reset_desktop_prefs
-from mcbadge_channel import PUBLIC_CHANNEL, encode_group_text
+from mcbadge_channel import PUBLIC_CHANNEL, Channel, encode_group_text
+
+TEST_CH = Channel.from_hashtag_name("test")
 from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len, ROUTE_TYPE_FLOOD,
                             PAYLOAD_TYPE_GRP_TXT)
 
@@ -65,11 +67,13 @@ def _fresh():
     M._instance = None
     m = M.get_instance()
     m._tx_queue = []
+    if m.get_channel("#test") is None:
+        m.add_channel("#test")
     return m
 
 
-def _incoming(text, sender="Bob", path=b"\x2f\x5b", ts=1000):
-    payload = encode_group_text(PUBLIC_CHANNEL, sender, text, ts)
+def _incoming(text, sender="Bob", path=b"\x2f\x5b", ts=1000, channel=TEST_CH):
+    payload = encode_group_text(channel, sender, text, ts)
     return MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT),
                           encode_path_len(len(path)), path, payload).to_bytes()
 
@@ -102,14 +106,14 @@ def test_channel_answer():
     m._ingest(_incoming("Test from Gent", ts=1010), rssi=-80, snr=6.5)
     _assert(len(m._auto_replies) == 1, m._auto_replies)
     due, kind, chat, reply, who = m._auto_replies[0]
-    _assert(kind == "ch" and chat == "Public", (kind, chat))
+    _assert(kind == "ch" and chat == "#test", (kind, chat))
     _assert(reply == "@[Bob] ack Dendermonde 2 hops 2f,5b", reply)
     # not due yet: nothing goes out
     m._auto_reply_tick()
     _assert(len(m._auto_replies) == 1 and not m._tx_queue)
     _flush(m)
     _assert(len(m._tx_queue) == 1)
-    mine = m.get_messages("Public")[-1]
+    mine = m.get_messages("#test")[-1]
     _assert(not mine["incoming"] and mine["text"] == reply, mine)
     # the same sender again within the minute: no second answer
     m._ingest(_incoming("test again", ts=1100), rssi=-80, snr=6.0)
@@ -120,13 +124,38 @@ def test_channel_answer():
     print("channel answer: ok")
 
 
+def test_only_on_test_channel():
+    m = _fresh()
+    m.set_setting("test_reply", True)
+    m._ingest(_incoming("test", channel=PUBLIC_CHANNEL), rssi=-80, snr=6.0)
+    _assert(not m._auto_replies, m._auto_replies)
+    m._ingest(_incoming("test", ts=1500), rssi=-80, snr=6.0)
+    _assert(len(m._auto_replies) == 1)
+    _assert(ar.answers_on("#test") and ar.answers_on("#Test"))
+    _assert(not ar.answers_on("Public") and not ar.answers_on("#testing"))
+    print("only on #test: ok")
+
+
+def test_test_channel_seeded_once():
+    reset_desktop_prefs()
+    mcbadge_manager._FALLBACK_PREFS.data["test_channel_seeded"] = False   # a badge from before 0.9.11
+    M._instance = None
+    m = M.get_instance()
+    _assert(m.get_channel("#test") is not None)
+    m.remove_channel("#test")
+    M._instance = None
+    m = M.get_instance()
+    _assert(m.get_channel("#test") is None)                 # stays deleted
+    print("#test seeded once: ok")
+
+
 def test_muted_and_switched_off():
     m = _fresh()
     m.set_setting("test_reply", True)
-    m.set_muted("Public", True)
+    m.set_muted("#test", True)
     m._ingest(_incoming("test"), rssi=-80, snr=6.0)
     _assert(not m._auto_replies)
-    m.set_muted("Public", False)
+    m.set_muted("#test", False)
     m._ingest(_incoming("test", ts=2000), rssi=-80, snr=6.0)
     _assert(len(m._auto_replies) == 1)
     m.set_setting("test_reply", False)          # switched off while it waits: not sent
@@ -206,18 +235,18 @@ def test_team_mate_answers_first():
     _assert([r[4] for r in m._auto_replies] == ["Alice"], m._auto_replies)
     _flush(m)
     _assert(len(m._tx_queue) == 1)
-    _assert(m.get_messages("Public")[-1]["text"].startswith("@[Alice] "))
+    _assert(m.get_messages("#test")[-1]["text"].startswith("@[Alice] "))
     print("team mate answers first: ok")
 
 
 def test_due_answer_not_stuck_behind_later_one():
     m = _fresh()
     m.set_setting("test_reply", True)
-    m._auto_replies = [(m._now_ms() + 60000, "ch", "Public", "later", "A"),
-                       (m._now_ms() - 1, "ch", "Public", "@[B] received: now", "B")]
+    m._auto_replies = [(m._now_ms() + 60000, "ch", "#test", "later", "A"),
+                       (m._now_ms() - 1, "ch", "#test", "@[B] received: now", "B")]
     m._auto_reply_tick()
     _assert([r[3] for r in m._auto_replies] == ["later"], m._auto_replies)
-    _assert(m.get_messages("Public")[-1]["text"] == "@[B] received: now")
+    _assert(m.get_messages("#test")[-1]["text"] == "@[B] received: now")
     print("due answer first: ok")
 
 

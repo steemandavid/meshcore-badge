@@ -124,6 +124,7 @@ def reset_desktop_prefs():
     global _FALLBACK_PREFS
     _FALLBACK_PREFS = _MemoryPrefs()
     _FALLBACK_PREFS.data["channels_seeded"] = True
+    _FALLBACK_PREFS.data["test_channel_seeded"] = True
 _SHARED_PREFS = None         # the one SharedPreferences object of this app (see _prefs)
 
 
@@ -261,6 +262,9 @@ REINIT_BACKOFF_MAX_MS = 60000
 # Seeded into every fresh install alongside "Public" -- a hashtag channel, so there is no key
 # to hand out: everyone who knows the name derives the same one. Removable like any other.
 DEFAULT_CHANNEL = "fri3dcamp"
+# Also seeded once, on fresh installs and on badges that were installed before: the channel
+# where the badge answers test messages (mcbadge_autoreply.CHANNEL).
+TEST_CHANNEL = "test"
 
 # Set by the UI module (meshcore.py): INTENT_FACTORY(kind, key) -> Intent, or None. A
 # notification carries it so that tapping it opens the conversation it is about. The manager
@@ -1023,6 +1027,7 @@ class MeshCoreManager:
 
         Guarded by a flag rather than "is it missing?", so that deleting it makes it stay
         deleted instead of coming back on the next boot."""
+        self._seed_test_channel()
         try:
             p = self._prefs()
             if p.get_bool("channels_seeded", False):
@@ -1041,6 +1046,23 @@ class MeshCoreManager:
                 ed.put_bool("channels_seeded", True)
         except Exception as e:
             print("MeshCore: seed flag error:", repr(e))
+
+    def _seed_test_channel(self):
+        """Join #test once (flag "test_channel_seeded"), so a badge answers tests there. Deleting
+        it keeps it deleted."""
+        try:
+            if self._prefs().get_bool("test_channel_seeded", False):
+                return
+            if self.get_channel("#" + TEST_CHANNEL) is None:
+                ch = Channel.from_hashtag_name(TEST_CHANNEL)
+                self._channels.append(ch)
+                self._messages.setdefault(ch.name, [])
+                self._save_channels()
+                print("MeshCore: joined #%s (test answers)" % TEST_CHANNEL)
+            with _PrefsEdit() as (_, ed):
+                ed.put_bool("test_channel_seeded", True)
+        except Exception as e:
+            print("MeshCore: seed test channel error:", repr(e))
 
     def channel_kind(self, name):
         ch = self.get_channel(name)
@@ -2413,8 +2435,9 @@ class MeshCoreManager:
         try:
             if not self.get_setting("test_reply") or not mcbadge_autoreply.is_test(text):
                 return False
-            if kind == "ch" and sender == self.nickname():
-                return False
+            if kind == "ch" and (sender == self.nickname()
+                                 or not mcbadge_autoreply.answers_on(chat)):
+                return False                 # channels: only #test (not #public)
             key = (kind, chat, sender)
             last = self._auto_reply_last.get(key)
             if last is not None and self._ms_since(last) < mcbadge_autoreply.PER_SENDER_S * 1000:

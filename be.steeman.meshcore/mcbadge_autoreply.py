@@ -17,6 +17,7 @@ queue of replies) and sends them.
 """
 
 WORD = "test"
+CHANNEL = "#test"       # the only channel where a test is answered (not #public, not others)
 DEFAULT_TEXT = "ack"     # the reply when "test_reply_text" is empty
 MAX_TEXT = 40                 # characters of the user's own part of the reply
 PER_SENDER_S = 60             # one reply per sender and chat per this many seconds
@@ -32,6 +33,11 @@ SLOT_MS = 4000
 JITTER_MS = 1000
 DM_DELAY_MS = 2500            # a DM answer: nobody else answers it, so no slot
 MAX_PENDING = 3
+
+
+def answers_on(channel):
+    """True for the channel where tests are answered: #test (any case)."""
+    return (channel or "").lower() == CHANNEL
 
 
 def is_test(text):
