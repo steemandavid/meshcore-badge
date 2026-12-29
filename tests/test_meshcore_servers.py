@@ -165,10 +165,10 @@ def test_room_server_login_carries_the_sync_time():
 
 def test_password_is_kept_sealed():
     m = _fresh()
-    _assert(m.remember_server_password(SRV, "cqdeon4bds")[0])
+    _assert(m.remember_server_password(SRV, "verzonnen1")[0])
     stored = (m._prefs().get_dict("server_pw", {}) or {})[SRV]
     _assert("cqde" not in stored and "on4bds" not in stored, "the password is in the preferences as it is")
-    _assert(m.server_password(SRV) == "cqdeon4bds")
+    _assert(m.server_password(SRV) == "verzonnen1")
     # another identity (a new key pair) cannot read it
     other_pub, other_prv = mc.generate_keypair(seed=bytes([17] * 32))
     m.get_identity = lambda: (other_pub, other_prv)

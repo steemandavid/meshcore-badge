@@ -29,12 +29,12 @@ def test_login_and_request_roundtrip():
     me_pub, _me_prv, srv_pub, srv_prv, secret = _keys()
     _assert(secret == mc.shared_secret(srv_prv, me_pub))
     ts = 0x662D5A10
-    payload = rq.encode_login(secret, me_pub, srv_pub[0], ts, "cqdeon4bds")
+    payload = rq.encode_login(secret, me_pub, srv_pub[0], ts, "verzonnen1")
     _assert(payload[0] == srv_pub[0] and payload[1:33] == me_pub and len(payload) == 33 + 2 + 16)
     # what the server sees: it derives the same secret from the pubkey in the packet
     got = rq.decode_envelope(payload[0:1] + bytes([me_pub[0]]) + payload[33:], me_pub[0] if False else srv_pub[0],
                              [(me_pub, mc.shared_secret(srv_prv, me_pub))])
-    _assert(got and got[1] == struct.pack("<I", ts) + b"cqdeon4bds" + b"\x00" * 2, got)
+    _assert(got and got[1] == struct.pack("<I", ts) + b"verzonnen1" + b"\x00" * 2, got)
     # a REQ and its answer
     req = rq.encode_req(secret, me_pub, srv_pub[0], ts + 5, rq.REQ_GET_STATUS)
     got = rq.decode_envelope(req, srv_pub[0], [(me_pub, secret)])
