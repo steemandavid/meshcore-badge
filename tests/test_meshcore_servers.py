@@ -17,6 +17,7 @@ import mcbadge_manager as mm
 import mcbadge_req as rq
 from mcbadge_manager import MeshCoreManager as M
 from mcbadge_packet import (MeshCorePacket, make_header, encode_path_len, ROUTE_TYPE_FLOOD,
+                            ROUTE_TYPE_TRANSPORT_FLOOD,
                             PAYLOAD_TYPE_REQ, PAYLOAD_TYPE_ANON_REQ, PAYLOAD_TYPE_RESPONSE,
                             PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_TXT_MSG)
 
@@ -46,9 +47,11 @@ def _queued(m, payload_type):
     """The one packet the manager queued, checked to be of payload_type; its payload."""
     _assert(len(m._tx_queue) == 1, "%d packets queued" % len(m._tx_queue))
     raw, due = m._tx_queue.pop(0)
-    _assert((raw[0] >> 2) & 0x0F == payload_type, "wrong payload type 0x%02x" % raw[0])
-    _assert((raw[0] & 3) == ROUTE_TYPE_FLOOD, "no route known yet: should be flooded")
-    return raw[2:]
+    pkt = MeshCorePacket.parse(raw)
+    _assert(pkt.payload_type == payload_type, "wrong payload type 0x%02x" % raw[0])
+    _assert(pkt.route_type in (ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD),
+            "no route known yet: should be flooded")
+    return pkt.payload
 
 
 def _path_return(extra, path=b""):

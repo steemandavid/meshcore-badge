@@ -1371,10 +1371,14 @@ class MeshCoreManager:
                 if fri3d:
                     self._rf_sw = Pin(46, Pin.OUT)
                     self._rf_sw.value(1); print("RF_SW set to HIGH")
-                # adapt(): the board decides which driver class radioChip is, and the upstream
-                # one (MicroPythonOS#229) renames every method. Returns it untouched on the
-                # driver 0.17.x ships, so this costs nothing today.
+                # adapt(): the board decides which driver class radioChip is; the upstream
+                # driver uses configure()/low-level recv/send, translated in mcbadge_radio.
+                # After the CH32 reset above, an upstream driver must re-apply its
+                # construction-time setup (TCXO, RF switch, IRQ routing) before begin().
                 self._radio = mcbadge_radio.adapt(LoRaManager.radioChip)
+                reinit = getattr(self._radio, "reinit", None)
+                if reinit is not None:
+                    reinit()
                 state = self._radio.begin(**self._radio_kwargs())
                 print("MeshCoreManager: begin state=%s (attempt %d)" % (state, attempt))
                 if state == 0:
@@ -1382,11 +1386,9 @@ class MeshCoreManager:
                 time.sleep_ms(200)  # bad begin -> settle and retry once
             # Configure RX regardless of the reported begin state (best effort).
             try:
-                # Non-blocking RX, but NO DIO1 interrupt handler (callback=None -> the driver
-                # arms continuous receive and calls clearDio1Action). We poll DIO1/IRQ from the
-                # worker thread instead (_poll_radio_rx): the soft pin IRQ ran in the main VM
-                # thread and got starved by another app's LVGL/LCD-DMA when backgrounded, which
-                # dropped packets. The worker thread runs regardless of the foreground app.
+                # Receive continuously with no user IRQ callback; the worker thread polls the
+                # DIO1 pin and IRQ flags itself (_poll_radio_rx). A Python callback ran in the
+                # main VM thread and was starved when another app held LVGL/LCD-DMA.
                 self._radio.setBlockingCallback(False, None)
                 if fri3d:
                     self._radio.setDio2AsRfSwitch(False)
@@ -1783,14 +1785,14 @@ class MeshCoreManager:
             # chip mode = status bits [6:4]; 0x50 = RX (healthy).
             if (st & 0x70) == 0x50:
                 # In receive, but is it still able to hear? Seen on a badge: status RX for 21
-                # minutes, not one packet, with the chip's RX timeout flag (0x0020) left set.
+                # minutes, not one packet, with the chip's RX timeout flag (0x0200) left set.
                 # DIO1 only carries RX_DONE, so the poller never looked, and nothing ever
                 # cleared the flag or started receiving again. A restart cleared it.
                 try:
                     irq = self._radio.getIrqStatus()
                 except Exception:
                     irq = 0
-                if irq & 0x0020:
+                if irq & 0x0200:
                     self._rx_timeouts += 1
                     print("MeshCoreManager: RX timeout flag was left set; listening again")
                     self._radio.clearIrqStatus()

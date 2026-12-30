@@ -2,10 +2,8 @@
 
 Run:  PYTHONPATH=be.steeman.meshcore python3 tests/test_meshcore_radio.py
 
-The point of these is that the upstream-driver path (MicroPythonOS#229) cannot be exercised
-on a badge until MicroPythonOS actually ships it, and by then a mistranslated method name or
-a wrong unit is a silently detuned radio rather than a crash.  Fakes standing in for both
-drivers let the translation be checked now.
+Fakes stand in for the released legacy driver and the upstream lora.SX1262 low-level
+driver so the translation can be checked without a badge.
 """
 
 import mcbadge_radio
@@ -21,7 +19,7 @@ def _assert(c, m=""):
 
 
 class FakeLegacy:
-    """Stands in for drivers.lora.sx1262.SX1262 (what 0.17.x ships)."""
+    """Stands in for drivers.lora.sx1262.SX1262 (camelCase API, releases through 0.25.x)."""
     TX_DONE = 1
     RX_DONE = 2
     STATUS = {0: "ERR_NONE", -6: "ERR_RX_TIMEOUT"}
@@ -30,69 +28,107 @@ class FakeLegacy:
         return 2
 
 
-class FakeRadio:
-    """The inner upstream lora.SX1262."""
-
-    def __init__(self):
-        self.slept = None
-        self._dio1 = "dio1-pin"
-
-    def sleep(self, warm_start=True):
-        self.slept = warm_start
+class FakePacket(bytearray):
+    def __init__(self, data, rssi, snr):
+        super().__init__(data)
+        self.rssi = rssi
+        self.snr = snr
 
 
-class FakePolled:
-    """Stands in for mpos.polled_sx126x.PolledSX126x (the lora-upstream branch)."""
-    TX_DONE = 1
-    RX_DONE = 2
-    STATUS = {0: "ERR_NONE", -7: "ERR_CRC_MISMATCH"}
+class FakeUpstream:
+    """Stands in for the upstream lora.SX1262 low-level driver."""
 
     def __init__(self):
         self.calls = []
-        self.rssi = -42.0
-        self.snr = 7.5
         self.cfg = None
         self.callback = "unset"
-        self._radio = FakeRadio()
+        self._dio1 = "dio1-pin"
+        self._tx = False
+        self.crc_errors = 0
+        self.poll_result = True
+        self.poll_crc_inc = 0
+        self.irq_flags = 2
+        self.status = (5, 1)
+        self.tx_poll_results = []
+        self.slept = None
+        self.prepared = None
+        self.start_recv_calls = []
+        self.clear_count = 0
+        self.reinit_calls = 0
 
-    def get_irq_status(self):
-        self.calls.append("get_irq_status"); return 2
-
-    def clear_irq_status(self):
-        self.calls.append("clear_irq_status")
-
-    def start_recv(self):
-        self.calls.append("start_recv")
-
-    def get_status(self):
-        self.calls.append("get_status"); return 0x50
-
-    def get_packet_status(self):
-        self.calls.append("get_packet_status"); return 0x112233
-
-    def send(self, data):
-        self.calls.append("send"); return (len(data), 0)
-
-    def recv(self, len_=0):
-        self.calls.append("recv"); return (b"hello", 0)
+    def standby(self):
+        self.calls.append("standby")
 
     def configure(self, cfg):
-        self.calls.append("configure"); self.cfg = cfg
+        self.calls.append(("configure", cfg))
+        self.cfg = cfg
 
-    def set_callback(self, cb):
+    def calibrate_image(self):
+        self.calls.append("calibrate_image")
+
+    def start_recv(self, continuous=False, timeout_ms=None, rx_length=0xFF):
+        self.calls.append(("start_recv", continuous))
+        self.start_recv_calls.append(continuous)
+
+    def poll_recv(self):
+        self.calls.append("poll_recv")
+        if self.poll_crc_inc:
+            self.crc_errors += self.poll_crc_inc
+            self.poll_crc_inc = 0
+        return self.poll_result
+
+    def prepare_send(self, data):
+        self.calls.append(("prepare_send", bytes(data)))
+        self.prepared = bytes(data)
+
+    def start_send(self):
+        self.calls.append("start_send")
+        self._tx = True
+        return True
+
+    def poll_send(self):
+        self.calls.append("poll_send")
+        if self.tx_poll_results:
+            res = self.tx_poll_results.pop(0)
+            if res is not True:
+                self._tx = False
+            return res
+        self._tx = False
+        return False
+
+    def sleep(self, warm_start=True):
+        self.calls.append(("sleep", warm_start))
+        self.slept = warm_start
+
+    def set_irq_callback(self, cb):
+        self.calls.append(("set_irq_callback", cb))
         self.callback = cb
 
-    def clear_callback(self):
-        self.callback = None
+    def _get_irq(self):
+        self.calls.append("_get_irq")
+        return self.irq_flags
+
+    def _clear_irq(self):
+        self.calls.append("_clear_irq")
+        self.clear_count += 1
+
+    def _get_status(self):
+        self.calls.append("_get_status")
+        if isinstance(self.status, Exception):
+            raise self.status
+        return self.status
+
+    def reinit(self):
+        self.calls.append("reinit")
+        self.reinit_calls += 1
 
 
 # --- constants ------------------------------------------------------------------- #
 
 def test_consts_reads_them_off_whichever_driver_we_were_handed():
     _assert(consts(FakeLegacy()).RX_DONE == 2)
-    _assert(consts(FakePolled()).RX_DONE == 2)
-    # Both drivers agree on the SX1262's own IRQ bits, which is what makes this safe.
-    _assert(FakeLegacy.RX_DONE == FakePolled.RX_DONE)
+    _assert(consts(FakeUpstream()).RX_DONE == 2)
+    _assert(FakeLegacy.RX_DONE == 2)
 
 
 def test_consts_falls_back_when_the_chip_carries_nothing():
@@ -106,7 +142,6 @@ def test_status_name_tolerates_an_unknown_code():
     chip = FakeLegacy()
     _assert(status_name(chip, 0) == "ERR_NONE")
     _assert(status_name(chip, -6) == "ERR_RX_TIMEOUT")
-    # A code this driver's table lacks must not raise: it only ever feeds a log line.
     _assert(status_name(chip, -999) == "ERR_-999", status_name(chip, -999))
     _assert(status_name(None, -6) == "ERR_RX_TIMEOUT")
 
@@ -116,78 +151,158 @@ def test_status_name_tolerates_an_unknown_code():
 def test_is_legacy_and_adapt_pass_through():
     legacy = FakeLegacy()
     _assert(is_legacy(legacy))
-    # Untouched on the driver shipping today: no wrapper, no behaviour change.
     _assert(adapt(legacy) is legacy)
     _assert(adapt(None) is None)
 
 
 def test_adapt_wraps_the_upstream_driver():
-    polled = FakePolled()
-    _assert(not is_legacy(polled))
-    a = adapt(polled)
-    _assert(a is not polled)
+    chip = FakeUpstream()
+    _assert(not is_legacy(chip))
+    a = adapt(chip)
+    _assert(a is not chip)
     _assert(a.getIrqStatus() == 2)
-    _assert(polled.calls == ["get_irq_status"], polled.calls)
+    _assert(chip.calls == ["_get_irq"], chip.calls)
 
 
-# --- method translation ----------------------------------------------------------- #
+# --- upstream adapter ------------------------------------------------------------- #
 
-def test_every_translated_method_reaches_its_snake_case_name():
-    polled = FakePolled()
-    a = adapt(polled)
-    a.getIrqStatus(); a.clearIrqStatus(); a.startReceive()
-    a.getStatus(); a.getPacketStatus()
-    _assert(polled.calls == ["get_irq_status", "clear_irq_status", "start_recv",
-                             "get_status", "get_packet_status"], polled.calls)
-
-
-def test_rssi_and_snr_are_properties_upstream_not_methods():
-    a = adapt(FakePolled())
-    _assert(a.getRSSI() == -42.0)
-    _assert(a.getSNR() == 7.5)
+def test_begin_standby_configure_and_calibrates_image():
+    chip = FakeUpstream()
+    a = adapt(chip)
+    _assert(a.begin(**MESHCORE_RADIO) == 0)
+    _assert(chip.calls[0] == "standby", chip.calls)
+    _assert(chip.calls[1][0] == "configure", chip.calls)
+    _assert(chip.calls[2] == "calibrate_image", chip.calls)
+    _assert(chip.cfg["freq_khz"] == 869618)
 
 
-def test_send_and_recv_keep_their_tuple_shape():
-    a = adapt(FakePolled())
-    _assert(a.send(b"abc") == (3, 0))
-    _assert(a.recv() == (b"hello", 0))
-
-
-def test_setBlockingCallback_none_clears_the_user_callback():
-    # This app only ever calls (False, None): worker-polled RX, no DIO1 handler.
-    polled = FakePolled()
-    adapt(polled).setBlockingCallback(False, None)
-    _assert(polled.callback is None)
-    adapt(polled).setBlockingCallback(False, "cb")
-    _assert(polled.callback == "cb")
+def test_setBlockingCallback_arms_continuous_rx_without_a_user_callback():
+    chip = FakeUpstream()
+    a = adapt(chip)
+    a.setBlockingCallback(False, None)
+    _assert(chip.callback is None)
+    _assert(chip.start_recv_calls == [True], chip.start_recv_calls)
+    a.setBlockingCallback(False, "cb")
+    _assert(chip.callback == "cb")
 
 
 def test_setDio2AsRfSwitch_is_a_no_op_but_must_not_raise():
-    # Bring-up calls it unconditionally; upstream fixes it at construction instead.
-    _assert(adapt(FakePolled()).setDio2AsRfSwitch(False) is None)
+    _assert(adapt(FakeUpstream()).setDio2AsRfSwitch(False) is None)
 
 
 def test_sleep_maps_retainConfig_to_warm_start():
-    polled = FakePolled()
-    adapt(polled).sleep(retainConfig=False)
-    _assert(polled._radio.slept is False, polled._radio.slept)
+    chip = FakeUpstream()
+    adapt(chip).sleep(retainConfig=False)
+    _assert(chip.slept is False, chip.slept)
+    adapt(chip).sleep(retainConfig=True)
+    _assert(chip.slept is True, chip.slept)
 
 
-def test_irq_exposes_the_inner_dio1_pin():
-    _assert(adapt(FakePolled()).irq == "dio1-pin")
+def test_irq_exposes_the_dio1_pin():
+    _assert(adapt(FakeUpstream()).irq == "dio1-pin")
 
 
 def test_unknown_attributes_fall_through_to_the_chip():
-    polled = FakePolled()
-    a = adapt(polled)
-    _assert(a.STATUS is FakePolled.STATUS)   # so consts() finds them through the wrapper
+    chip = FakeUpstream()
+    chip.STATUS = FakeLegacy.STATUS
+    a = adapt(chip)
+    _assert(a.STATUS is FakeLegacy.STATUS)
     _assert(consts(a).RX_DONE == 2)
+
+
+def test_poll_packet_reads_once_and_scales_snr_from_quarter_db():
+    chip = FakeUpstream()
+    chip.poll_result = FakePacket(b"hello", -42, 30)  # 30 quarter-dB = 7.5 dB
+    a = adapt(chip)
+    _assert(a.getRSSI() == -42, a.getRSSI())
+    _assert(a.getSNR() == 7.5, a.getSNR())
+    msg, err = a.recv()
+    _assert(msg == b"hello" and err == 0, (msg, err))
+    _assert(chip.calls.count("poll_recv") == 1, chip.calls)
+
+
+def test_poll_packet_reports_crc_error_and_timeout():
+    chip = FakeUpstream()
+    chip.poll_result = True
+    chip.poll_crc_inc = 1
+    a = adapt(chip)
+    msg, err = a.recv()
+    _assert(msg == b"" and err == -7, (msg, err))
+
+    chip = FakeUpstream()
+    chip.poll_result = True
+    chip.irq_flags = 0x0200
+    a = adapt(chip)
+    a.getIrqStatus()
+    msg, err = a.recv()
+    _assert(msg == b"" and err == -6, (msg, err))
+
+
+def test_send_starts_tx_and_returns_legacy_tuple():
+    chip = FakeUpstream()
+    a = adapt(chip)
+    _assert(a.send(b"abc") == (3, 0))
+    _assert(chip.prepared == b"abc", chip.prepared)
+    _assert(("prepare_send", b"abc") in chip.calls and "start_send" in chip.calls)
+
+
+def test_clearIrqStatus_finishes_tx_before_clearing_irq():
+    chip = FakeUpstream()
+    chip.tx_poll_results = [True, 12345]
+    chip._tx = True
+    a = adapt(chip)
+    a.clearIrqStatus()
+    _assert(chip.calls.count("poll_send") == 2, chip.calls)
+    _assert(chip.clear_count == 0, chip.clear_count)
+    _assert(chip._tx is False)
+
+    chip = FakeUpstream()
+    a = adapt(chip)
+    a.clearIrqStatus()
+    _assert(chip.clear_count == 1 and "poll_send" not in chip.calls, chip.calls)
+
+
+def test_startReceive_finishes_tx_then_arms_continuous_rx():
+    chip = FakeUpstream()
+    chip.tx_poll_results = [999]
+    chip._tx = True
+    a = adapt(chip)
+    a.startReceive()
+    _assert("poll_send" in chip.calls and chip.start_recv_calls == [True], chip.calls)
+
+    chip = FakeUpstream()
+    a = adapt(chip)
+    a.startReceive()
+    _assert("poll_send" not in chip.calls and chip.start_recv_calls == [True], chip.calls)
+
+
+def test_getStatus_synthesizes_the_legacy_status_byte():
+    chip = FakeUpstream()
+    chip.status = (5, 2)
+    _assert(adapt(chip).getStatus() == 0x54)
+    chip.status = (0, 0)
+    _assert(adapt(chip).getStatus() == 0x00)
+    chip.status = RuntimeError("status error")
+    _assert(adapt(chip).getStatus() == 0x00)
+
+
+def test_reinit_delegates_to_the_driver_and_requires_support():
+    chip = FakeUpstream()
+    a = adapt(chip)
+    a.reinit()
+    _assert(chip.reinit_calls == 1, chip.reinit_calls)
+
+    class NoReinit:
+        pass
+    try:
+        adapt(NoReinit()).reinit()
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
 
 
 # --- begin() / lora_cfg translation ------------------------------------------------ #
 
-# Mirrors MESHCORE_RADIO in mcbadge_manager, which cannot be imported off-badge (it pulls
-# in machine/mpos). Keep in step with it -- a drift here detunes the radio silently.
 MESHCORE_RADIO = dict(
     freq=869.618, bw=62.5, sf=8, cr=8, syncWord=0x12, preambleLength=16,
     implicit=False, crcOn=True, tcxoVoltage=3.0,
@@ -197,11 +312,10 @@ MESHCORE_RADIO = dict(
 
 def test_to_lora_cfg_converts_units_and_names():
     cfg = to_lora_cfg(MESHCORE_RADIO)
-    # MHz -> kHz. Getting this wrong puts us on the wrong band entirely.
     _assert(cfg["freq_khz"] == 869618, cfg["freq_khz"])
     _assert(cfg["sf"] == 8)
-    _assert(cfg["bw"] == 62.5)          # kHz in both drivers
-    _assert(cfg["coding_rate"] == 8)    # 4/8, denominator in both
+    _assert(cfg["bw"] == 62.5)
+    _assert(cfg["coding_rate"] == 8)
     _assert(cfg["syncword"] == 0x12)
     _assert(cfg["preamble_len"] == 16)
     _assert(cfg["output_power"] == 22)
@@ -209,8 +323,6 @@ def test_to_lora_cfg_converts_units_and_names():
 
 def test_to_lora_cfg_drops_keys_upstream_would_silently_ignore():
     cfg = to_lora_cfg(MESHCORE_RADIO)
-    # These are constructor-time on upstream and owned by the board; passing them into
-    # configure() would look applied while doing nothing.
     for k in ("tcxoVoltage", "currentLimit", "useRegulatorLDO", "blocking",
               "crcOn", "implicit", "freq", "cr", "syncWord", "preambleLength", "power"):
         _assert(k not in cfg, k)
@@ -221,22 +333,12 @@ def test_to_lora_cfg_emits_only_what_was_given():
     _assert(to_lora_cfg({"sf": 7}) == {"sf": 7})
 
 
-def test_begin_configures_and_reports_success_like_the_legacy_driver():
-    polled = FakePolled()
-    a = adapt(polled)
-    _assert(a.begin(**MESHCORE_RADIO) == 0)   # legacy begin() returns 0 on success
-    _assert(polled.cfg["freq_khz"] == 869618)
-    _assert("configure" in polled.calls)
-
-
 # --- framework lock --------------------------------------------------------------- #
 
 def test_lock_calls_are_noops_without_the_framework():
-    # Off-badge `from mpos import LoRaManager` fails, which is the same code path as an OS
-    # whose LoRaManager has no acquire(): nobody is arbitrating, so we take the radio.
     _assert(lock_acquire("meshcore") is True)
     _assert(lock_holder() is None)
-    lock_release("meshcore")   # must not raise
+    lock_release("meshcore")
 
 
 class _FakeLoRaManager:
@@ -278,7 +380,6 @@ def test_lock_uses_the_framework_when_it_exposes_one():
         lock_release("meshcore")
         _assert(_FakeLoRaManager.released == ["meshcore"])
 
-        # Denied: another app holds the radio, and we must report who.
         _FakeLoRaManager._granted = False
         _FakeLoRaManager.holder = "lora_chat"
         _assert(lock_acquire("meshcore") is False)
@@ -306,8 +407,8 @@ def test_a_throwing_framework_lock_does_not_brick_the_app():
     had = sys.modules.get("mpos")
     sys.modules["mpos"] = mod
     try:
-        _assert(lock_acquire("meshcore") is True)   # degrade to the pre-#229 free-for-all
-        lock_release("meshcore")                    # must not propagate
+        _assert(lock_acquire("meshcore") is True)
+        lock_release("meshcore")
     finally:
         if had is None:
             del sys.modules["mpos"]
@@ -316,7 +417,6 @@ def test_a_throwing_framework_lock_does_not_brick_the_app():
 
 
 def test_module_imports_nothing_hardware_specific_at_load():
-    # The whole point of keeping this module import-clean: CI runs it off-badge.
     src = open(mcbadge_radio.__file__).read()
     for bad in ("\nimport mpos", "\nfrom mpos", "\nimport lvgl",
                 "\nfrom drivers", "\nimport machine"):

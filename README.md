@@ -51,8 +51,9 @@ a failed download leaves the app folder gone. Until that is fixed, install from 
   (at most 64, 32 or 21 hops). 2-byte by default since 0.9.9; repeaters with firmware older than
   1.14 drop 2-byte and 3-byte messages, so choose 1-byte where those are still around.
 - **Flood scope** — send floods inside a region (transport codes), as current MeshCore apps do;
-  off by default; a channel can have its own (channel menu, Flood scope). Message details show
-  the repeaters a message came through, by name where known.
+  region `be` by default (clear it in Messaging for unscoped floods); a channel can have its
+  own (channel menu, Flood scope). Message details show the repeaters a message came through,
+  by name where known.
 - **Answer test messages** — off by default (Messaging settings). A message with the word "test" gets
   an answer in the `#test` channel (not in #public or any other channel; every badge joins `#test` once, since 0.9.11) or as a DM: `@[Bob] ack Dendermonde 2 hops 2f,5b,33`
   (`0 hops direct` without repeaters; the text before the hop count is yours to set, "ack" when empty). Badges with the same answer text are a team: on a

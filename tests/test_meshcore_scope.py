@@ -59,19 +59,23 @@ def test_setting():
         except ValueError:
             pass
     s = ms.Settings({})
-    _assert(s.get("flood_scope") == "")
+    _assert(s.get("flood_scope") == "be", "region-scoped by default")
     print("setting: ok")
 
 
 def test_manager_scopes_what_it_sends():
+    import mcbadge_manager as mm
     from mcbadge_manager import MeshCoreManager as M
     M._instance = None
+    mm.reset_desktop_prefs()
     m = M.get_instance()
     flood = MeshCorePacket(make_header(ROUTE_TYPE_FLOOD, PAYLOAD_TYPE_GRP_TXT),
                            encode_path_len(0), b"", b"0123456789abcdef").to_bytes()
     m._tx_queue = []
     m._enqueue_tx(flood)
-    _assert(m._tx_queue[-1][0] == flood, "unscoped by default")
+    pkt = MeshCorePacket.parse(m._tx_queue[-1][0])
+    _assert(pkt.route_type == ROUTE_TYPE_TRANSPORT_FLOOD
+            and sc.matches(pkt, sc.region_key("be")), "scoped by default")
     _assert(m.set_setting("flood_scope", "#be")[0])
     _assert(m.get_setting("flood_scope") == "be")
     m._enqueue_tx(flood)
@@ -80,13 +84,15 @@ def test_manager_scopes_what_it_sends():
     _assert(not m.set_setting("flood_scope", "two words")[0])
     _assert(m.set_setting("flood_scope", "")[0])
     m._enqueue_tx(flood)
-    _assert(m._tx_queue[-1][0] == flood)
+    _assert(m._tx_queue[-1][0] == flood, "explicitly unscoped")
     print("manager scopes what it sends: ok")
 
 
 def test_scope_per_channel():
+    import mcbadge_manager as mm
     from mcbadge_manager import MeshCoreManager as M
     M._instance = None
+    mm.reset_desktop_prefs()
     m = M.get_instance()
     _assert(m.add_channel("scoped", "")[0] and m.add_channel("plain", "")[0])
 
@@ -98,15 +104,17 @@ def test_scope_per_channel():
     _assert(m.set_channel_scope("#scoped", "#nl") == (True, None) and m.channel_scope("#scoped") == "nl")
     _assert(m.set_channel_scope("#plain", "-") == (True, None))
     _assert(m.set_channel_scope("#plain", "two words")[0] is False)
-    _assert(sc.matches(sent("#scoped"), sc.region_key("nl")), "its own region, general setting off")
+    _assert(sc.matches(sent("#scoped"), sc.region_key("nl")), "its own region")
     _assert(sent("#plain").route_type == ROUTE_TYPE_FLOOD)
-    _assert(sent("Public").route_type == ROUTE_TYPE_FLOOD, "no general scope")
-    _assert(m.set_setting("flood_scope", "be")[0])
-    _assert(sc.matches(sent("Public"), sc.region_key("be")), "follows the general setting")
+    _assert(sc.matches(sent("Public"), sc.region_key("be")), "default general scope be")
+    _assert(m.set_setting("flood_scope", "nl")[0])
+    _assert(sc.matches(sent("Public"), sc.region_key("nl")), "follows the general setting")
     _assert(sc.matches(sent("#scoped"), sc.region_key("nl")), "its own beats the general one")
     _assert(sent("#plain").route_type == ROUTE_TYPE_FLOOD, "- stays unscoped")
     _assert(m.set_channel_scope("#scoped", "")[0])
-    _assert(sc.matches(sent("#scoped"), sc.region_key("be")))
+    _assert(sc.matches(sent("#scoped"), sc.region_key("nl")))
+    _assert(m.set_setting("flood_scope", "")[0])
+    _assert(sent("Public").route_type == ROUTE_TYPE_FLOOD, "clearing the general scope")
     print("scope per channel: ok")
 
 

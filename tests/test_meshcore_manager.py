@@ -385,7 +385,7 @@ def test_queued_packet_waits_before_it_goes_out():
 
 def test_latched_rx_timeout_flag_starts_listening_again():
     """Seen on badge #1: status RX for 21 minutes and not one packet received, with the chip's
-    RX timeout flag (0x0020) left set. DIO1 only carries RX_DONE, so the poller never looked.
+    RX timeout flag (0x0200) left set. DIO1 only carries RX_DONE, so the poller never looked.
     The watchdog now does, and starts receiving again."""
     class Radio:
         def __init__(self, irq):
@@ -413,7 +413,7 @@ def test_latched_rx_timeout_flag_starts_listening_again():
         m = _fresh()
         m._running = True               # the service is on: the watchdog works
         m._radio_ready = True
-        r = Radio(0x0020)
+        r = Radio(0x0200)
         m._radio = r
         m._rx_watchdog()
         _assert(r.rearmed == 1 and m._rx_timeouts == 1 and m._reinit_count == 0)

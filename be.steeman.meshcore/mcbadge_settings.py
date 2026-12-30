@@ -58,8 +58,9 @@ DEFAULTS = {
     "custom_radio": (dict, None),
     "tx_power": (int, 22),
     # Region floods are scoped to (transport codes), without '#'; "" = unscoped. Repeaters
-    # that deny unscoped floods only pass on scoped ones (see mcbadge_scope).
-    "flood_scope": (str, ""),
+    # that deny unscoped floods only pass on scoped ones (see mcbadge_scope). Default to the
+    # local region so MeshCore v1.19+ repeaters accept our floods; clear it for unscoped.
+    "flood_scope": (str, "be"),
     # Bytes per hop the repeaters add to the path of our floods, minus one: 0 = 1 byte (the
     # default up to 0.9.8), 1 = 2 bytes, 2 = 3 bytes. Repeaters before firmware 1.14 drop 2 and
     # 3 bytes. Set under Messaging, or by the phone app (CMD_SET_PATH_HASH_MODE).

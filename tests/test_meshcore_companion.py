@@ -296,14 +296,22 @@ def test_settings_screens_of_the_app():
     _assert(_ask(c, bytes([cp.CMD_SET_AUTOADD_CONFIG, 3, 2])) == ok)
     _assert(_ask(c, bytes([cp.CMD_GET_AUTOADD_CONFIG])) == [bytes([25, 3, 2])])
     _assert(_ask(c, bytes([cp.CMD_GET_ALLOWED_REPEAT_FREQ])) == [bytes([26])])
-    # default flood scope = the badge's flood_scope setting
-    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) == [bytes([28])])
-    key = mcbadge_scope.region_key("be")
-    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"be", 31) + key) == ok)
+    # default flood scope = the badge's flood_scope setting (be by default)
+    key_be = mcbadge_scope.region_key("be")
+    key_nl = mcbadge_scope.region_key("nl")
+    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) ==
+            [bytes([28]) + cp._pad(b"be", 31) + key_be])
+    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"be", 31) + key_be) == ok)
     _assert(m.get_setting("flood_scope") == "be")
-    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) == [bytes([28]) + cp._pad(b"be", 31) + key])
-    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"nl", 31) + key) == [bytes([1, 6])])
+    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) ==
+            [bytes([28]) + cp._pad(b"be", 31) + key_be])
+    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"nl", 31) + key_be) == [bytes([1, 6])])
+    _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE]) + cp._pad(b"nl", 31) + key_nl) == ok)
+    _assert(m.get_setting("flood_scope") == "nl")
+    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) ==
+            [bytes([28]) + cp._pad(b"nl", 31) + key_nl])
     _assert(_ask(c, bytes([cp.CMD_SET_DEFAULT_FLOOD_SCOPE])) == ok and m.get_setting("flood_scope") == "")
+    _assert(_ask(c, bytes([cp.CMD_GET_DEFAULT_FLOOD_SCOPE])) == [bytes([28])])
     print("settings screens of the app: ok")
 
 
